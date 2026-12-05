@@ -173,6 +173,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      rms_weight: torch.Tensor | None = None,
                      *, rms_eps: float | None = None,
                      low_latency: bool | None = None,
+                     shared_routed_post_scale: float | None = None,
                      shared_input: tuple[torch.Tensor, torch.Tensor] | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
@@ -196,7 +197,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, shared_input
+        rms_weight, rms_eps, low_latency, shared_routed_post_scale, shared_input
     )
     if shared_input is not None:
         stream = torch.npu.current_stream(y.device)

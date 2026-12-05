@@ -36,7 +36,7 @@ __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf_
 }
 
 // Linear1 epilogue: SwiGLU and FP8 quantization
-template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
+template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kSGLangQuant = false>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
                                         uint32_t valid_m, float activation_clamp) {
@@ -103,6 +103,14 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
                 asc_mul(value[pair_idx], value[pair_idx], route_weight[pair_idx / kNumPairsPerRow], pair_mask_b32);
         }
 
+        if constexpr (kSGLangQuant) {
+            #pragma unroll
+            for (uint32_t i = 0; i < kNumPairs; ++i) {
+                vector_bfloat16_t rounded;
+                asc_float2bfloat16_rn(rounded, value[i], pair_mask_b32, ASC_POSITION_EVEN);
+                asc_bfloat162float(value[i], rounded, asc_create_mask_b16(PAT_ALL), ASC_POSITION_EVEN);
+            }
+        }
         // Reduce amax for both 32-channel groups in each SF pair
         #pragma unroll
         for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
@@ -118,7 +126,8 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             // Round max(amax, 1e-4) / 448 up to a power of two
             asc_select(bits[0], bits[0], bits[1], group_mask_b32);
             asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pair_mask_b32);  // FP32 bits of 1e-4
-            asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);  // Carry when significand > 1.75
+            if constexpr (!kSGLangQuant)
+                asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);  // Carry when significand > 1.75
             asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
             asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
                            reinterpret_cast<vector_int32_t&>(bits[0]), -0x04000000, pair_mask_b32);  // Subtract 8 from exponent
@@ -129,6 +138,10 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
 
             // Store FP8 and UE8M0 scales
             vector_fp8_e4m3fn_t value_fp8;
+            if constexpr (kSGLangQuant) {
+                asc_min_scalar(value[pair_idx], value[pair_idx], 448.0f, pair_mask_b32);
+                asc_max_scalar(value[pair_idx], value[pair_idx], -448.0f, pair_mask_b32);
+            }
             asc_float2e4m3_rn_sat(value_fp8, value[pair_idx], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
             asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
                                         reinterpret_cast<vector_uint32_t&>(value_fp8), pair_mask_b32);
@@ -158,9 +171,11 @@ __simd_callee__ inline void load_as_float(vector_float& value, __ubuf__ rmsnorm_
 }
 
 // Combine BF16 inputs in their fixed route order; input stride is num_channels
-template <bool kRMSNorm, typename rmsnorm_type>
+template <bool kRMSNorm, bool kDense, typename rmsnorm_type, typename... Scale>
 __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
-                                          uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk) {
+                                          uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk,
+                                          __ubuf__ float* weights, uint32_t valid_routes, bool has_shared, Scale... scales) {
+    const float scalar_scales[] = {scales...};
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
@@ -181,13 +196,39 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ 
         asc_duplicate_scalar(sum0, 0.0f);
         asc_duplicate_scalar(sum1, 0.0f);
         auto input_ptr = inputs + channel_idx;
-        for (uint32_t input_idx = 0; input_idx < num_inputs; ++ input_idx) {
+        uint32_t slot = 0;
+        #pragma unroll
+        for (uint32_t input_idx = 0; input_idx < (kDense ? sizeof...(Scale) : num_inputs); ++ input_idx) {
             vector_bfloat16_t value;
             vector_float value0, value1;
             asc_loadalign_postupdate(value, input_ptr, num_channels);
 
             // Widen BF16 exactly with zero low bits
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+            if constexpr (kDense) {
+                asc_mul_scalar(value0, value0, scalar_scales[input_idx], mask_b32);
+                asc_mul_scalar(value1, value1, scalar_scales[input_idx], mask_b32);
+            } else if (input_idx < num_inputs - static_cast<uint32_t>(has_shared)) {
+                while ((valid_routes & (1u << slot)) == 0)
+                    ++slot;
+                vector_float weight;
+                asc_loadalign_brc(weight, weights + slot);
+                asc_mul(value0, value0, weight, mask_b32);
+                asc_mul(value1, value1, weight, mask_b32);
+                ++slot;
+            }
+#ifdef DG_SHARED_POST_SCALE_BITS
+            if (has_shared && input_idx + 1 == num_inputs) {
+                vector_bfloat16_t rounded0, rounded1;
+                asc_float2bfloat16_rn(rounded0, sum0, mask_b32, ASC_POSITION_EVEN);
+                asc_float2bfloat16_rn(rounded1, sum1, mask_b32, ASC_POSITION_EVEN);
+                asc_bfloat162float(sum0, rounded0, mask_b16, ASC_POSITION_EVEN);
+                asc_bfloat162float(sum1, rounded1, mask_b16, ASC_POSITION_EVEN);
+                constexpr float scale = __builtin_bit_cast(float, DG_SHARED_POST_SCALE_BITS);
+                asc_mul_scalar(sum0, sum0, scale, mask_b32);
+                asc_mul_scalar(sum1, sum1, scale, mask_b32);
+            }
+#endif
             asc_add(sum0, sum0, value0, mask_b32);
             asc_add(sum1, sum1, value1, mask_b32);
         }

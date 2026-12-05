@@ -126,7 +126,7 @@ __aicore__ constexpr auto make_reduce_buffer(uint32_t addr = 0, uint32_t end_add
     constexpr uint32_t kNumInputs = kConfig.num_topk + (kConfig.num_shared_experts > 0);
     // Extra FP32 OFF output storage in BF16 row units
     constexpr uint32_t kNumOutputBF16Rows = not kRMSNorm and std::is_same_v<rmsnorm_type, float> ? sizeof(rmsnorm_type) / sizeof(bfloat16_t) : 0;
-    constexpr uint32_t kNumBF16Rows = kNumInputs + kNumOutputBF16Rows;
+    constexpr uint32_t kNumBF16Rows = kNumInputs + kNumOutputBF16Rows + 1;  // Last row stages FP32 route weights.
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     constexpr uint32_t kReservedBytes = kRMSNorm ? (1 + kFinalCombine) * kConfig.hidden * sizeof(rmsnorm_type) + sizeof(vector_float) : 0;
     const uint32_t num_available_bytes = addr + kReservedBytes <= end_addr ? end_addr - addr - kReservedBytes : 0;
@@ -161,7 +161,12 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
     const auto combine_input = kWorkspace.combine_input.get_ptr(buffer);
     auto& stage_idx = state.stage_idx;
     const auto emit_chunk = [&](uint32_t reduce_stage_idx, uint32_t token_idx, uint32_t channel_base,
-                                uint32_t num_inputs, uint32_t num_channels) __aicore__ {
+                                uint32_t num_inputs, uint32_t num_channels, uint32_t valid_routes) __aicore__ {
+        const auto route_weights = reinterpret_cast<__ubuf__ float*>(ub_reduce_inputs[reduce_stage_idx].ptr()
+            + (ub_reduce_inputs.shape_m - 1) * num_chunk_channels);
+        if (num_inputs != kNumInputs)
+            copy_gm_to_ub(route_weights, kWorkspace.input.topk_weights.get_ptr(buffer, token_idx * kConfig.num_topk),
+                      1, kConfig.num_topk, kConfig.num_topk * sizeof(float), asc_load_l2_cache_mode::NOTALLOC_KEEP);
         notify<PIPE_MTE2, PIPE_V>(kReduceFull, reduce_stage_idx);
         // Accumulate in FP32; keep widening stores separate from unread inputs
         const auto ub_inputs = ub_reduce_inputs[reduce_stage_idx].ptr();
@@ -177,7 +182,18 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             if (channel_base == 0)
                 wait<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
         }
-        vf_combine_reduce<kRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
+        if (num_inputs == kNumInputs) {
+            const auto gm_weights = reinterpret_cast<__gm__ uint32_t*>(
+                kWorkspace.input.topk_weights.get_ptr(buffer, token_idx * kConfig.num_topk));
+            [&]<size_t... I>(std::index_sequence<I...>) __aicore__ {
+                vf_combine_reduce<kRMSNorm, true>(ub_inputs, ub_output, num_inputs, num_channels,
+                    ub_square_sum.ptr(), channel_base == 0, route_weights, valid_routes, kHasSharedExperts,
+                    (I < kConfig.num_topk ? __builtin_bit_cast(float, asc_load_dev(gm_weights + I)) : 1.0f)...);
+            }(std::make_index_sequence<kNumInputs>{});
+        } else {
+            vf_combine_reduce<kRMSNorm, false>(ub_inputs, ub_output, num_inputs, num_channels,
+                ub_square_sum.ptr(), channel_base == 0, route_weights, valid_routes, kHasSharedExperts, 1.0f);
+        }
         const auto output_row = output + static_cast<uint64_t>(token_idx) * kConfig.hidden;
         if constexpr (kRMSNorm) {
             notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, reduce_stage_idx);
@@ -248,7 +264,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     }
                 }
                 if (slot.tok != ~0u and slot.pending == 0) {
-                    emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden);
+                    emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden, slot.valid);
                     slot.tok = ~0u, -- state.num_remaining_tokens, emitted = true;
                 }
             }
@@ -300,17 +316,19 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, stage_idx);
 
             // Pack valid routed inputs, then shared output, preserving accumulation order.
-            uint32_t num_inputs = 0;
+            uint32_t num_inputs = 0, valid_routes = 0;
             for (uint32_t topk_slot_idx = 0; topk_slot_idx < kNumInputs; ++ topk_slot_idx) {
                 if (not all_routes_valid and topk_slot_idx < kConfig.num_topk and asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(
                         buffer, token_idx * kConfig.num_topk + topk_slot_idx)) == ~uint32_t{0})
                     continue;
+                if (topk_slot_idx < kConfig.num_topk)
+                    valid_routes |= 1u << topk_slot_idx;
                 const auto src = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden + channel_base;
                 copy_gm_to_ub(ub_reduce_inputs[stage_idx].ptr() + num_inputs * num_channels,
                               src, 1, num_channels, num_channels * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
                 ++ num_inputs;
             }
-            emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels);
+            emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels, valid_routes);
             stage_idx = (stage_idx + 1) % kNumReduceStages;
 
             // Save the resume position
@@ -1036,9 +1054,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const auto ub_output = reinterpret_cast<__ubuf__ float8_e4m3_t*>(ub_input);
             const auto ub_output_sf_ptr = ub_output_sf[stage_idx].ptr();
             if (is_shared) {
-                vf_swiglu_quant<false, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
+                vf_swiglu_quant<false, STORE_BLOCK_M
+#ifdef DG_SHARED_POST_SCALE_BITS
+                            , true
+#endif
+                        >(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
             } else {
-                vf_swiglu_quant<true, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, ub_route_weights.ptr(), stage_valid_m, activation_clamp);
+                vf_swiglu_quant<false, STORE_BLOCK_M, true>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
             }
             epi.m_idx_in_block += stage_valid_m;
 
