@@ -174,6 +174,79 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
 
+#### 在主节点一键测真实 EP64 MegaMoE
+
+在第一台机器 `141.61.54.180` 上启动。其余七台按脚本中的 IP 顺序分配节点 rank。
+每台使用 8 张卡，节点间使用兼容的 CPU 架构、Python、PyTorch 和 CANN 环境。多机运行只需在主节点拉取要测的分支。主节点通过 SSH 非交互登录其余节点，结束后通过 SCP 收集结果。首次连接会将主机密钥写入当前用户的 `known_hosts`。
+启动器取主节点当前 Git 提交，在 `<repo>/.megamoe-runs/code/` 下准备只包含已提交源码和本次使用的 `_C` 扩展的运行副本。首次用主节点的开发环境编译扩展，按需初始化 DeepJIT 和 magic_enum 子模块。仅修改测试脚本时复用扩展。远端需对相同绝对路径有写权限，可直接通过 SSH 接收运行副本，无需 GitHub 访问或切换自己的工作分支。同一版本再次运行会命中缓存。
+每次归档里的 `code_sync.json` 记录提交和各节点的 `source`、`synced` 或 `cached` 状态。`package.log` 保存主节点打包和编译日志。
+默认走 LL，使用 FP8 激活、FP4 路由专家权重、一个 FP8 共享专家、384 个路由专家、Top-6、H=5120、I=2304、clamp=10。
+默认输入按专家严格均衡，每 rank 的 token 数依次为 32、64、128、256、512、1024。`--routing uniform` 可改用随机路由。
+
+在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
+
+```bash
+python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 0
+python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
+```
+
+在主节点运行 `bash scripts/pull_and_run_megamoe_ep64.sh --timer 0 --LL 0 --bs 256 1024` 可更新当前分支，再测普通路径的两个 BS。省略 `--LL` 时默认走低延迟路径，`--bs` 与 `--num-tokens` 等价。低延迟路径支持每卡最多 4096 tokens。
+
+主节点的 Git 代理地址为 `http://141.4.159.218:9600`。使用认证代理时，将带 URL 编码凭据的完整 URL 单独写入 `~/.config/megamoe/git-proxy`（权限 600）。Git 子进程会用同一 URL 设置 `http_proxy` 和 `https_proxy`。显式设置的 `MEGAMOE_GIT_PROXY` 优先，设为空字符串可直连。
+
+各节点的非交互 shell 若需加载 CANN/Python，追加 `--env-file /absolute/path/to/env.sh`。
+该文件在每台机器上分别 source。`--hosts` 可覆盖节点列表，第一项为当前主节点及 rendezvous 地址。`--port` 可覆盖默认端口 8361。
+
+已安装 `/opt/deepgemm-ep64` 的容器可从任意 checkout 运行一键脚本。入口复用容器部署的运行锁、空闲卡预检、worker 环境和 SSH 包装器。源码取自当前 checkout，快照使用部署的运行缓存。未安装该容器部署时，入口使用常规的 SSH 启动方式。`config.json` 记录源码目录和运行缓存目录，`code_sync.json` 记录实际分发的提交。
+
+- `--timer 0` 使用无算子内打点的特化。每个 case 预热 10 次，msprof 正式采 30 次。预热前执行 AllReduce，正式每轮按清 L2、NPU sleep、单元素 FP32 AllReduce、MegaMoE 的顺序执行。每个 rank 的 `*_msprof.csv` 保留 30 个按设备时间排序的 kernel 主记录，含迭代编号、task ID、起止时间和耗时。`rank_max_percentiles.csv` 先按每轮取最慢 rank，再对 30 个值计算 P50/P95/P99（线性插值）。
+- `--timer 1` 每个 BS 先做 AllReduce，再用同一输入、同一 timer-on 算子预热 10 轮。随后清零计时器缓冲区，做 AllReduce，执行第 11 轮，仅导出该轮所有 rank 的原始 cycle CSV 和 trace JSON。
+- `--timer 0` 同时从每个 rank 的同一份原始采集执行 `msprof --export=on`，将原生 JSON 归档到主节点的 `msprof_json/caseNNN_bs*_shared1/rankNNNN/`。终端按 BS 显示轮数和最慢 rank 的 P50/P95/P99。`--timer 1` 显示各 BS 已收齐的 rank 数。
+- 每次启动在主节点当前目录按本地时间（月日时分，24 小时制）创建归档。例如 8 月 3 日 06:05 开启打点会生成 `megamoe_ep64_timer1_08030605`，同一分钟再次启动同一模式会生成 `megamoe_ep64_timer1_run2_08030605`。目录内含参数、每节点日志及 `nodeNN/caseNNN_bs*_shared1/rankNNNN_*`。远端节点的副本保存在 checkout 下的 `.megamoe-runs/<本次目录名>/nodeNN`。启动器在收齐并检查全部结果后返回成功。
+
+#### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
+
+设备源码基于官方 `main` 的 `fd5d22d`，未带批量反量化与 UB 交错优化。
+两版用同一套 v3 协议。从各自分支在隔离环境重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
+真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
+H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
+这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。
+
+```bash
+git submodule update --init --recursive
+python -m pip install . --no-build-isolation
+
+export DG_JIT_CACHE_DIR=/absolute/version-specific/jit
+export TRACE_ROOT=/absolute/version-specific/traces
+mkdir "$TRACE_ROOT"  # 当前 run 新目录，不覆盖原采集
+COMMON=(--num-processes 8 --hidden 5120 --intermediate-hidden 2304 --num-experts 48 --num-topk 6
+        --num-shared-experts 1 0 --activation-clamp 10 --routing balanced --low-latency 1
+        --skip-baseline --skip-correctness --skip-prof)
+# 可先用 --num-shared-experts 1 --num-tokens 32 在另一个输出目录做烟测。
+python tests/test_mega_moe.py "${COMMON[@]}" --num-tokens 32 64 94 128 256 512 1024 \
+  --timer-dir "$TRACE_ROOT/regular"
+python tests/test_mega_moe.py "${COMMON[@]}" --num-tokens 4096 --timer-dir "$TRACE_ROOT/bs4096"
+```
+
+4096 单独启动，避免将常规组的注册容量从 1024 拉大到 4096。4096 是强制 low-latency 的边界；两版使用相同模式，
+覆盖优化版的 UB 双槽交错路径。`--timer-dir` 每个 case 预热 10 轮 timer-on forward，再导出第 11 轮的流水。
+每个 case 每 rank 各有一份 `rank0000_timer.json` / `rank0000_timer.csv`（以 rank 为文件名）；CSV 保留原始 cycle，
+跨 rank 时钟**没有对齐**。GMM 的 ISSUE 不等于 FIX 完成，不能用它推算硬件忙时或 timer 开销。
+
+自己的脚本可以直接传 `timer=`：
+
+```python
+from deep_gemm.mega.timer import allocate_timer, export_trace
+
+timer = allocate_timer(y.device)
+deep_gemm.fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer, timer=timer)
+export_trace(timer.cpu().numpy(), "traces/my_run", rank=global_rank)
+```
+
+每次采集使用新 buffer 或在同一 stream 中先清零；在 kernel 完成前不要释放或复用。单 rank 的设备 buffer 约 204 MiB；每个逻辑核、每类动态事件上限 8192 条，超限会报错，不输出截断结果。默认 `timer=None`，JIT 使用关闭打点的特化。
+
+`*_ISSUE` 标的是 Scalar 发出指令的区间，不是 DMA、向量或 FIX 完成。GMM1/GMM2 的 ISSUE 从首块输入就绪后开始（若有原生 Scalar 等待），到发布 issued 计数为止；共享专家的 GMM、SwiGLU 和 GMM2 等待单独命名。AIV0 权重预处理在低延时模式按 tile 记，流式模式按会让出执行权的 K block 记。`AIV_METADATA` 包含原生 metadata 完成等待；没有把它当成单独的 AllGather 带宽测量。v3 不兼容旧版 DS v2 raw。
+
 ### HC Prenorm GEMM
 
 Prenorm GEMM for the DeepSeek mHC (Manifold-Constrained Hyper-Connections) module, which nearly saturates the HBM write bandwidth.
