@@ -28,7 +28,7 @@ template <uint32_t SHAPE_N, uint32_t SHAPE_K,
           uint32_t kNumTopk, uint32_t kNumSharedExperts, uint32_t kNumCachedDuplicates,
           bool kHasBias, bool kHasImageBias, bool kHasMask, bool kHasFixedRouting,
           bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kHasRandomRouting,
-          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline>
+          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline, bool kHashRouting = false>
 __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
     asc_init();
 
@@ -261,8 +261,9 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                     copy_gm_to_ub(ub_flags + ub_layout.flag_stride,
                                   reinterpret_cast<__gm__ uint8_t*>(args.force_random + token_idx), 1, num_rows, num_rows);
                 if constexpr (kHasFixedRouting) {
-                    copy_gm_to_ub(ub_flags + 2 * ub_layout.flag_stride,
-                                  reinterpret_cast<__gm__ uint8_t*>(args.fix_routing_mask + token_idx), 1, num_rows, num_rows);
+                    if constexpr (not kHashRouting)
+                        copy_gm_to_ub(ub_flags + 2 * ub_layout.flag_stride,
+                                      reinterpret_cast<__gm__ uint8_t*>(args.fix_routing_mask + token_idx), 1, num_rows, num_rows);
                     copy_gm_to_ub(fixed,
                                   reinterpret_cast<__gm__ int32_t*>(
                                       args.unmapped_topk_idx + uint64_t(token_idx) * args.unmapped_topk_idx_stride),
@@ -286,7 +287,7 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                 bool need_scores = true, need_random = false;
                 if constexpr (ub_layout.num_row_list_bytes != 0) {
                     vf_classify<kHasImageBias, kHasMask, kHasFixedRouting, kHasRandomRouting,
-                                kNumRows, ub_layout.flags, ub_layout.row_list>(num_rows);
+                                kNumRows, ub_layout.flags, ub_layout.row_list, kHashRouting>(num_rows);
                     notify<PIPE_V, PIPE_S>(kResultReady);
                     wait<PIPE_V, PIPE_S>(kResultReady);
                     const auto num_routed_rows = reinterpret_cast<__ubuf__ uint32_t*>(ub_layout.row_list) + 5 * aligned(kNumRows, 8u);
@@ -345,7 +346,7 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                         } else {
                             const bool image = kHasImageBias and ub_flags[3 * ub_layout.flag_stride + row_idx];
                             const auto row_bias = image ? ub_bias + ub_layout.stride : ub_bias;
-                            if (kHasFixedRouting and ub_flags[2 * ub_layout.flag_stride + row_idx])
+                            if (kHashRouting or (kHasFixedRouting and ub_flags[2 * ub_layout.flag_stride + row_idx]))
                                 vf_gate<SHAPE_N, kNumTopk, kNumSharedExperts, kNumCachedDuplicates,
                                         kHasPhysicalMap, kHasUnmappedOutput, true>(
                                     scores.ptr() + row_idx * ub_layout.stride, nullptr, false, output, ub_ranking, ub_map,
