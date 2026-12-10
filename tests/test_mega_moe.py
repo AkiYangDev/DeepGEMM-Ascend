@@ -584,7 +584,7 @@ if __name__ == '__main__':
     parser.add_argument('--profile-timer', action='store_true',
                         help='enable device timer for every fused profiling sample; --timer-dir alone only exports a trace')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
-    parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
+    parser.add_argument('--skip-baseline', action='store_true', help='skip the external reference implementation')
     args = parser.parse_args()
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
@@ -596,7 +596,12 @@ if __name__ == '__main__':
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
 
-    args.skip_correctness |= args.num_correctness_tests == 0 or ((args.skip_baseline or args.num_processes == 1) and not args.rms_norm)
+    args.skip_correctness |= args.num_correctness_tests == 0
+    if args.compare_ai_cores is not None:
+        if args.skip_correctness:
+            parser.error('--compare-ai-cores requires correctness checks')
+    else:
+        args.skip_correctness |= (args.skip_baseline or args.num_processes == 1) and not args.rms_norm
     hidden, intermediate_hidden = args.hidden, args.intermediate_hidden
     num_shapes = max(len(hidden), len(intermediate_hidden))
     assert len(hidden) in (1, num_shapes) and len(intermediate_hidden) in (1, num_shapes), \
