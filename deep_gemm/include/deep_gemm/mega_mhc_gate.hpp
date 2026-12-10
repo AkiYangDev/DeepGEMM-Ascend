@@ -16,7 +16,7 @@ template <uint32_t SHAPE_N, uint32_t SHAPE_K,
           bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kHasRandomRouting,
           uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline, bool kHashRouting>
 __global__ __mix__(1, 2) void mega_mhc_gate_kernel(KernelArgs) {
-    static_assert(kGateAICores == kNumAICores);
+    static_assert(kGateAICores == kNumAICores or kGateAICores == layout::mega_mhc::kReducedAICores);
     static_assert(SHAPE_K * kNumKSplits == kHidden);
     static_assert(not kPipeline);
     asc_init();
@@ -24,7 +24,7 @@ __global__ __mix__(1, 2) void mega_mhc_gate_kernel(KernelArgs) {
     constexpr uint32_t kHcRoutes = layout::mega_mhc::kNumRoutes;
     // Same mHC specialization as the 32-row, BF16 + row-major MXFP8 path.
     mega_mhc::run_mega_mhc<kHidden * kHcRoutes, 1024, 1, true, true, true,
-                           8, true, 16, true, true, true>(args.mhc);
+                           8, true, 16, true, true, true, kGateAICores>(args.mhc);
     mega_gate::run_mega_gate<SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N, BLOCK_K, MAD_M, MAD_N, MAD_K,
                              kNumL1Stages, kNumL0Stages, kGateAICores, kL2CtrlA, kL2CtrlB,
                              kNumTopk, kNumSharedExperts, kNumCachedDuplicates, kHasBias, kHasImageBias,

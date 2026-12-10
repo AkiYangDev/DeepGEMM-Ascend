@@ -79,7 +79,7 @@ struct MegaMhcGateRouting {
  * All other tensors must be contiguous. All tensors must share one NPU device,
  * or all be meta tensors in dry-run, which compiles without loading or launching.
  * H must be a positive multiple of 1024 and fit the kernel UB layout; T must fit in int32.
- * Nonempty execution requires 32 AI cores; T == 0 returns after validation.
+ * Nonempty execution requires at least 24 available AI cores; T == 0 returns after validation.
  */
 static void mega_mhc(const torch::Tensor& x,
                      const torch::Tensor& residual,
@@ -189,6 +189,9 @@ static void mega_mhc(const torch::Tensor& x,
 }
 
 static void register_apis(pybind11::module_& m) {
+    m.def("get_mega_mhc_num_ai_cores", []() {
+        return layout::mega_mhc::select_num_ai_cores(runtime->get_num_sms());
+    });
     using OptionalTensor = std::optional<torch::Tensor>;
     py::class_<MegaMhcGateRouting>(m, "MegaMhcGateRouting")
         .def(py::init<torch::Tensor, uint32_t, float, int, std::tuple<torch::Tensor, torch::Tensor>,

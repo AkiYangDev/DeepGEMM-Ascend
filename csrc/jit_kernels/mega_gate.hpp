@@ -41,8 +41,8 @@ static void launch_mega_gate(const MegaGateArgs& args,
     const uint32_t num_tasks_per_row = ceil_div(args.num_experts, config.block_n) * args.num_k_splits;
     const bool pipeline = uint64_t(ceil_div(args.num_tokens, config.block_m)) * num_tasks_per_row > num_ai_cores;
     if (mhc_args != nullptr)
-        DJ_HOST_ASSERT(not pipeline and num_ai_cores == kNumAICores,
-                       "MegaMHC + Gate requires a single Gate wave on 32 AICs");
+        DJ_HOST_ASSERT(not pipeline and (num_ai_cores == kNumAICores or num_ai_cores == layout::mega_mhc::kReducedAICores),
+                       "MegaMHC + Gate requires a single Gate wave on 24 or 32 AICs");
     const uint32_t num_wave_tokens = std::min(args.num_tokens, ceil_div(num_ai_cores, num_tasks_per_row) * config.block_m);
     const uint32_t num_rows = args.num_fixed_rows ? args.num_fixed_rows :
         std::min(64u / args.num_k_splits, ceil_div(num_wave_tokens, 2 * num_ai_cores));

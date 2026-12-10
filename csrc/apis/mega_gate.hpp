@@ -95,10 +95,13 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     // Fix the lane width of each token's weight reduction, including partially filled batches.
     const uint32_t num_fixed_rows = runtime->get_deterministic_algorithms()
         ? layout::get_num_packed_rows(8, num_physical_topk, simple_routing) : 0;
+    const uint32_t active_cores = runtime->get_num_sms();
+    const uint32_t num_ai_cores = sizeof...(MhcArgs) == 0 ? active_cores :
+        deep_gemm::layout::mega_mhc::select_num_ai_cores(active_cores);
     const auto key = std::format("{}/{}/{}/{}/{}/{}/{}/{}", m, n, k, num_topk, num_shared_experts,
-                                 runtime->get_num_sms(), simple_routing, num_fixed_rows);
+                                 num_ai_cores, simple_routing, num_fixed_rows);
     const auto cached = configs.get_or_create(key, [&] {
-        return std::make_shared<Config>(get_mega_gate_config(m, n, k, num_topk, num_shared_experts, simple_routing, num_fixed_rows));
+        return std::make_shared<Config>(get_mega_gate_config(m, n, k, num_topk, num_shared_experts, simple_routing, num_fixed_rows, num_ai_cores));
     });
     const auto& [config, num_k_splits] = *cached;
     launch_mega_gate({
