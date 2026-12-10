@@ -189,9 +189,23 @@ __aicore__ constexpr uint32_t final_reduce_stages() {
 
 template <typename Reduce, size_t... Slots>
 __aicore__ __forceinline__ void with_sglang_route_weights(__gm__ float* route_weights,
+                                                         uint32_t valid_routes,
                                                          std::index_sequence<Slots...>, Reduce reduce) {
+    constexpr uint32_t kAllRouted = static_cast<uint32_t>((uint64_t{1} << sizeof...(Slots)) - 1);
     const auto bits = reinterpret_cast<__gm__ uint32_t*>(route_weights);
-    reduce(__builtin_bit_cast(float, asc_load_dev(bits + Slots))...);
+    const uint32_t routed_mask = valid_routes & kAllRouted;
+    if (routed_mask == kAllRouted) {
+        reduce.template operator()<true>(__builtin_bit_cast(float, asc_load_dev(bits + Slots))...);
+    } else {
+        // Pack weights in the same ascending slot order as the routed rows in UB.
+        float packed_weights[sizeof...(Slots)]{};
+        uint32_t row = 0;
+        for (uint64_t remaining = routed_mask; remaining != 0; remaining &= remaining - 1) {
+            const uint32_t slot = static_cast<uint32_t>(asc_ffz(~remaining));
+            packed_weights[row++] = __builtin_bit_cast(float, asc_load_dev(bits + slot));
+        }
+        reduce.template operator()<false>(packed_weights[Slots]...);
+    }
 }
 
 // True once all output chunks are issued; in kSentinel mode polls 0xFFFF sentinels in the active bank
@@ -235,9 +249,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
         }
         if constexpr (kSGLangSharedExpert) {
             const auto route_weights = kWorkspace.input.topk_weights.get_ptr(buffer, token_idx * kConfig.num_topk);
-            with_sglang_route_weights(route_weights, std::make_index_sequence<kConfig.num_topk>{},
-                [&](auto... weights) __aicore__ {
-                    vf_combine_reduce_sglang(ub_inputs, ub_output, num_inputs - 1, num_channels, valid_routes, weights...);
+            with_sglang_route_weights(route_weights, valid_routes, std::make_index_sequence<kConfig.num_topk>{},
+                [&]<bool kAllRoutesValid>(auto... weights) __aicore__ {
+                    vf_combine_reduce_sglang<kAllRoutesValid>(ub_inputs, ub_output, num_inputs - 1, num_channels, weights...);
                 });
         } else {
             vf_combine_reduce<kRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
@@ -432,10 +446,10 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     wait<PIPE_MTE2, PIPE_V>(kReduceFull, s);
                     if constexpr (kSGLangSharedExpert) {
                         const auto route_weights = kWorkspace.input.topk_weights.get_ptr(buffer, item.tok * kConfig.num_topk);
-                        with_sglang_route_weights(route_weights, std::make_index_sequence<kConfig.num_topk>{},
-                            [&](auto... weights) __aicore__ {
-                                vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly>(
-                                    ub_inputs, ub_output, num_routed, kConfig.hidden, ub_sentinel_status, s, routed_valid, weights...);
+                        with_sglang_route_weights(route_weights, routed_valid, std::make_index_sequence<kConfig.num_topk>{},
+                            [&]<bool kAllRoutesValid>(auto... weights) __aicore__ {
+                                vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly, kAllRoutesValid>(
+                                    ub_inputs, ub_output, num_routed, kConfig.hidden, ub_sentinel_status, s, weights...);
                             });
                     } else {
                         vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly>(
