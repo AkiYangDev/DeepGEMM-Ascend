@@ -220,7 +220,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      timer: torch.Tensor | None = None,
                      combine_urma: bool = False,
                      before_launch=None,
-                     shared_routed_post_scale: float | None = None) -> None:
+                     shared_routed_post_scale: float | None = None,
+                     num_ai_cores: int | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
@@ -232,6 +233,11 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     Buffers configured with union_port_ids require explicit low_latency=True.
     `before_launch` runs after JIT compilation and immediately before the fused
     launch, allowing a caller to enqueue clock alignment on the current stream.
+
+    On a 28-AIC device, MTE low-latency defaults to 20 AICs. Other MTE
+    launches default to all available AICs up to 32. Pass an even
+    `num_ai_cores` to override the MTE launch size. All ranks must choose
+    the same launch size. POD/URMA uses 32 AICs.
 
     Set shared_routed_post_scale for SGLang shared-expert decode numerics.
     This mode requires a finite scale, shared expert weights, and no RMSNorm.
@@ -253,5 +259,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         activation, activation_clamp,
         fast_math,
         rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch,
-        shared_routed_post_scale
+        shared_routed_post_scale, num_ai_cores=num_ai_cores
     )

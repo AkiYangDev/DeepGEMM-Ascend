@@ -245,6 +245,30 @@ __simd_vf__ inline void vf_check_sentinel(__ubuf__ bfloat16_t* row, uint32_t num
     asc_storealign_1st(status, acc0, static_cast<int32_t>(status_idx));
 }
 
+template <bool kCheckSentinel, bool kAllRoutesValid>
+__simd_callee__ inline void accumulate_sglang_route(
+    __ubuf__ bfloat16_t*& input, uint32_t row, uint32_t num_routed,
+    uint32_t num_channels, float weight, const vector_bfloat16_t& zero_bf16,
+    vector_uint16_t& sentinel_max, vector_float& sum0, vector_float& sum1
+) {
+    if constexpr (not kAllRoutesValid) {
+        if (row >= num_routed)
+            return;
+    }
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_bfloat16_t value;
+    vector_float value0, value1;
+    asc_loadalign_postupdate(value, input, num_channels);
+    if constexpr (kCheckSentinel)
+        asc_max(sentinel_max, sentinel_max, reinterpret_cast<vector_uint16_t&>(value), mask_b16);
+    asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+    asc_mul_scalar(value0, value0, weight, mask_b32);
+    asc_mul_scalar(value1, value1, weight, mask_b32);
+    asc_add(sum0, sum0, value0, mask_b32);
+    asc_add(sum1, sum1, value1, mask_b32);
+}
+
 template <bool kHasShared, bool kCheckSentinel, bool kAllRoutesValid, typename rmsnorm_type, typename... RouteWeights>
 __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type*& output_ptr,
                                                         uint32_t channel_idx, uint32_t num_routed, uint32_t num_channels,
@@ -258,27 +282,13 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inp
     auto input_ptr = inputs + channel_idx;
     if constexpr (sizeof...(route_weights) > 0) {
         static_assert(kHasShared);
-        const float weights[] = {route_weights...};
         asc_duplicate_scalar(sum0, 0.0f);
         asc_duplicate_scalar(sum1, 0.0f);
-        #pragma unroll
-        for (uint32_t row = 0; row < sizeof...(RouteWeights); ++row) {
-            if constexpr (not kAllRoutesValid) {
-                if (row >= num_routed)
-                    break;
-            }
-            const float weight = weights[row];
-            vector_bfloat16_t value;
-            vector_float value0, value1;
-            asc_loadalign_postupdate(value, input_ptr, num_channels);
-            if constexpr (kCheckSentinel)
-                asc_max(sentinel_max0, sentinel_max0, reinterpret_cast<vector_uint16_t&>(value), mask_b16);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
-            asc_mul_scalar(value0, value0, weight, mask_b32);
-            asc_mul_scalar(value1, value1, weight, mask_b32);
-            asc_add(sum0, sum0, value0, mask_b32);
-            asc_add(sum1, sum1, value1, mask_b32);
-        }
+        // Consume the weights in slot order without a dynamically indexed VF array.
+        uint32_t row = 0;
+        (accumulate_sglang_route<kCheckSentinel, kAllRoutesValid>(
+             input_ptr, row++, num_routed, num_channels, route_weights, zero_bf16,
+             sentinel_max0, sum0, sum1), ...);
         // SGLang stores the routed sum in BF16 before scaling and adding shared output.
         vector_bfloat16_t rounded0, rounded1;
         asc_float2bfloat16_rn(rounded0, sum0, mask_b32, ASC_POSITION_EVEN);
