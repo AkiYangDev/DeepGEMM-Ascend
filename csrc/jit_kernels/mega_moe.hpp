@@ -20,6 +20,7 @@ struct MegaMoEArgs {
     void* rms_weight;
     float rms_eps;
     std::optional<bool> low_latency;
+    std::optional<float> shared_routed_post_scale;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -40,7 +41,11 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
-    const auto code = std::format(R"(
+    const auto policy = args.shared_routed_post_scale
+        ? std::format("#define DG_SHARED_POST_SCALE_BITS {}u\n",
+                      __builtin_bit_cast(uint32_t, *args.shared_routed_post_scale))
+        : std::string{};
+    const auto code = policy + std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{

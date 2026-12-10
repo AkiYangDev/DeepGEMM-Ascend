@@ -158,9 +158,13 @@ static void fp8_fp4_mega_moe(
     const bool& fast_math,
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
-    const std::optional<bool>& low_latency
+    const std::optional<bool>& low_latency,
+    const std::optional<float>& shared_routed_post_scale
 ) {
     // Config checks
+    DJ_HOST_ASSERT(not shared_routed_post_scale or
+                   (num_shared_experts > 0 and std::isfinite(*shared_routed_post_scale) and not rms_weight),
+                   "shared_routed_post_scale requires shared experts, a finite scale, and no RMSNorm");
     const auto [rm, rn, rk] = recipe;
     DJ_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
     DJ_HOST_ASSERT(activation == "swiglu" and fast_math);
@@ -228,6 +232,7 @@ static void fp8_fp4_mega_moe(
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
+        .shared_routed_post_scale = shared_routed_post_scale,
     });
 }
 
@@ -250,7 +255,8 @@ static void register_apis(py::module_& m) {
           py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
-          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
+          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
+          py::arg("shared_routed_post_scale") = py::none());
 }
 
 } // namespace deep_gemm::mega_moe
