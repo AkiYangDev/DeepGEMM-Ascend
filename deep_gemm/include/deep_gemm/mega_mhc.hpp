@@ -12,15 +12,14 @@ template <
     uint32_t SHAPE_K, uint32_t NORM_BLOCK_H, uint32_t kNumL1CoeffStages,
     bool kIsSFRowMajor = false, bool kStoreBF16 = true, bool kStoreFP8 = true,
     uint32_t kEpilogueBlockM = 16, bool kMixOnTailAIVs = false,
-    uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false
+    uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false,
+    bool kFollowWithGate = false
 >
-__global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
+__aicore__ __forceinline__ void run_mega_mhc(const KernelArgs& args) {
     static_assert(BLOCK_M == 16 or BLOCK_M == 32);
     static_assert(kEpilogueBlockM == 8 or kEpilogueBlockM == 16);
     constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
     static_assert(kStoreBF16 or kStoreFP8);
-    asc_init();
-    const auto& args = get_replicated_args<KernelArgs>();
     const auto &gm_residual = args.gm_residual, &gm_layer_input = args.gm_layer_input;
     const auto &gm_fn = args.gm_fn, &gm_shifted_prev_mix = args.gm_shifted_prev_mix,
                &gm_post_mix = args.gm_post_mix, &gm_comb_res_mix = args.gm_comb_res_mix;
@@ -93,6 +92,7 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
     constexpr uint32_t kIntraUBNewResidualFlagOffset = kIntraL1XFlagOffset + kNumL1XStages;
     constexpr uint32_t kIntraPrenormFlagOffset = kIntraUBNewResidualFlagOffset + kNumPostVFBlocks * kNumUBNewResidualStages;
     static_assert(kIntraPrenormFlagOffset + kNumChunkStages <= 16);
+    static_assert(not kFollowWithGate or kIntraPrenormFlagOffset + kNumChunkStages <= kGateInputReadyFlag);
 
     // FFTS notifications
     constexpr uint32_t kFFTSChunkFlagOffset = 0;
@@ -787,6 +787,26 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
         epilogue.drain_flags();
     }
     asc_set_atomic_none();
+    if constexpr (kFollowWithGate) {
+        asc_sync_pipe(PIPE_ALL);
+        if DG_IS_AIV {
+            // All local BF16 stores are visible before the paired AIC joins the barrier.
+            set_intra_block(PIPE_MTE3, asc_get_sub_block_id(), kGateInputReadyFlag);
+        }
+    }
+}
+
+template <
+    uint32_t SHAPE_K, uint32_t NORM_BLOCK_H, uint32_t kNumL1CoeffStages,
+    bool kIsSFRowMajor = false, bool kStoreBF16 = true, bool kStoreFP8 = true,
+    uint32_t kEpilogueBlockM = 16, bool kMixOnTailAIVs = false,
+    uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false
+>
+__global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
+    asc_init();
+    run_mega_mhc<SHAPE_K, NORM_BLOCK_H, kNumL1CoeffStages, kIsSFRowMajor, kStoreBF16, kStoreFP8,
+                 kEpilogueBlockM, kMixOnTailAIVs, BLOCK_M, kSplitNormQuant, kFullMBlocks>(
+        get_replicated_args<KernelArgs>());
 }
 
 } // namespace deep_gemm::mega_mhc
