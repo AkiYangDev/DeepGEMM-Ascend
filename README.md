@@ -161,6 +161,8 @@ MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rat
 
 ### MegaMoE
 
+已接入原仓 DeepGEMM 的推理模型，可以从 `develop/deepGemmPod` 安装 `deep_gemm_pod`，单独替换 MegaMoE。安装步骤、模型调用点和 EP64 decode 的 URMA V0/V5 开启条件见[推理模型替换 MegaMoE 指南](docs/megamoe-pod-inference.md)。
+
 Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked over EP8 with top-k=6 (each token routed to 6 experts) and one shared expert; all values are averaged across 8 ranks.
 
 | #Experts | Hidden | Intermediate | Tokens | Latency (us) | Computation (TFLOPS) | Memory bandwidth (GB/s) | Communication bandwidth (GB/s) |
