@@ -187,6 +187,13 @@ __aicore__ constexpr uint32_t final_reduce_stages() {
     }
 }
 
+template <typename Reduce, size_t... Slots>
+__aicore__ __forceinline__ void with_sglang_route_weights(__gm__ float* route_weights,
+                                                         std::index_sequence<Slots...>, Reduce reduce) {
+    const auto bits = reinterpret_cast<__gm__ uint32_t*>(route_weights);
+    reduce(__builtin_bit_cast(float, asc_load_dev(bits + Slots))...);
+}
+
 // True once all output chunks are issued; in kSentinel mode polls 0xFFFF sentinels in the active bank
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kFinalCombine = false, uint32_t kPreloadStages = 0,
           typename rmsnorm_type = bfloat16_t, typename slot_t = void, bool kTimer = false>
@@ -209,7 +216,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
     const auto shared_output = kWorkspace.shared_output.get_ptr(buffer);
     auto& stage_idx = state.stage_idx;
     const auto emit_chunk = [&](uint32_t reduce_stage_idx, uint32_t token_idx, uint32_t channel_base,
-                                uint32_t num_inputs, uint32_t num_channels) __aicore__ {
+                                uint32_t num_inputs, uint32_t num_channels, uint32_t valid_routes) __aicore__ {
         TimerScope<kTimer> trace(timer, AIV_REDUCE_ISSUE);
         notify<PIPE_MTE2, PIPE_V>(kReduceFull, reduce_stage_idx);
         // Accumulate in FP32; keep widening stores separate from unread inputs
@@ -226,7 +233,15 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             if (channel_base == 0)
                 wait<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
         }
-        vf_combine_reduce<kRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
+        if constexpr (kSGLangSharedExpert) {
+            const auto route_weights = kWorkspace.input.topk_weights.get_ptr(buffer, token_idx * kConfig.num_topk);
+            with_sglang_route_weights(route_weights, std::make_index_sequence<kConfig.num_topk>{},
+                [&](auto... weights) __aicore__ {
+                    vf_combine_reduce_sglang(ub_inputs, ub_output, num_inputs - 1, num_channels, valid_routes, weights...);
+                });
+        } else {
+            vf_combine_reduce<kRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
+        }
         const auto output_row = output + static_cast<uint64_t>(token_idx) * kConfig.hidden;
         if constexpr (kRMSNorm) {
             notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, reduce_stage_idx);
@@ -415,8 +430,17 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     TimerScope<kTimer> trace(timer, AIV_REDUCE_ISSUE);
                     notify<PIPE_MTE2, PIPE_V>(kReduceFull, s);
                     wait<PIPE_MTE2, PIPE_V>(kReduceFull, s);
-                    vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly>(
-                        ub_inputs, ub_output, num_routed, kConfig.hidden, ub_sentinel_status, s);
+                    if constexpr (kSGLangSharedExpert) {
+                        const auto route_weights = kWorkspace.input.topk_weights.get_ptr(buffer, item.tok * kConfig.num_topk);
+                        with_sglang_route_weights(route_weights, std::make_index_sequence<kConfig.num_topk>{},
+                            [&](auto... weights) __aicore__ {
+                                vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly>(
+                                    ub_inputs, ub_output, num_routed, kConfig.hidden, ub_sentinel_status, s, routed_valid, weights...);
+                            });
+                    } else {
+                        vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly>(
+                            ub_inputs, ub_output, num_routed, kConfig.hidden, ub_sentinel_status, s);
+                    }
                     notify<PIPE_V, PIPE_MTE3>(kReduceOutputFull, s);
                     notify<PIPE_V, PIPE_S>(kSentinelChecked, s);
                 }
@@ -536,7 +560,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                         }
                     }
                     if (slot.tok != ~0u and slot.pending == 0) {
-                        emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden);
+                        emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden, slot.valid);
                         slot.tok = ~0u, -- state.num_remaining_tokens, emitted = true;
                     }
                 }
@@ -602,7 +626,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
 
             // Pack valid routed inputs, then shared output, preserving accumulation order.
             uint32_t num_inputs = 0;
+            uint32_t valid_routes = 0;
             if constexpr (kSentinel) {
+                valid_routes = static_cast<uint32_t>(state.active_routed_mask);
                 for (uint64_t m = state.active_routed_mask; m != 0; m &= m - 1ull) {
                     const uint32_t topk_slot_idx = static_cast<uint32_t>(asc_ffz(~m));
                     const auto src = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden + channel_base;
@@ -640,6 +666,10 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     if (not all_routes_valid and topk_slot_idx < kConfig.num_topk and asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(
                             buffer, token_idx * kConfig.num_topk + topk_slot_idx)) == ~uint32_t{0})
                         continue;
+                    if constexpr (kSGLangSharedExpert) {
+                        if (topk_slot_idx < kConfig.num_topk)
+                            valid_routes |= uint32_t{1} << topk_slot_idx;
+                    }
                     const auto src = topk_slot_idx < kConfig.num_topk ?
                         combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden + channel_base :
                         shared_output + static_cast<uint64_t>(token_idx) * kConfig.hidden + channel_base;
@@ -648,7 +678,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     ++ num_inputs;
                 }
             }
-            emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels);
+            emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels, valid_routes);
             stage_idx = (stage_idx + 1) % kNumReduceStages;
 
             // Save the resume position
@@ -1363,7 +1393,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     notify_intra_block<PIPE_MTE3, 1, kNumEpilogueStages>(kLinear1Empty);
     notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
-    notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+    if constexpr (not kSGLangSharedExpert)
+        notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
     notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
@@ -1749,7 +1780,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
             const uint32_t stage_valid_m = min(STORE_BLOCK_M, epi.valid_m - stage_m_begin);
             // One tile can span multiple STORE_BLOCK_M stages. Start at its first payload issue.
-            if (not is_shared) {
+            const bool load_route_weights = not is_shared and not kSGLangSharedExpert;
+            if (load_route_weights) {
                 const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
                     buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M + stage_m_begin);
                 wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
@@ -1762,26 +1794,27 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 notify<PIPE_MTE2, PIPE_V>(kTopkFull);
             }
             wait_intra_block<PIPE_V, 1>(kLinear1Full, stage_idx);
-            if (not is_shared)
+            if (load_route_weights)
                 wait<PIPE_MTE2, PIPE_V>(kTopkFull);
 
             // Apply SwiGLU and quantize one epilogue stage in place
             const auto ub_input = ub_accum[stage_idx].ptr();
             const auto ub_output = reinterpret_cast<__ubuf__ float8_e4m3_t*>(ub_input);
             const auto ub_output_sf_ptr = ub_output_sf[stage_idx].ptr();
-            if (is_shared) {
+            if (not load_route_weights) {
                 if constexpr (kTimer) {
                     if (stage_idx == 0)
                         swiglu_start = asc_get_system_cycle();
                 }
-                vf_swiglu_quant<false, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
+                vf_swiglu_quant<false, STORE_BLOCK_M, kSGLangSharedExpert>(
+                    ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
             } else {
                 vf_swiglu_quant<true, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, ub_route_weights.ptr(), stage_valid_m, activation_clamp);
             }
             epi.m_idx_in_block += stage_valid_m;
 
             // Finish GM stores before FIX reuses this UB stage
-            if (not is_shared)
+            if (load_route_weights)
                 notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
             notify<PIPE_V, PIPE_MTE3>(kQuantFull);
             wait<PIPE_V, PIPE_MTE3>(kQuantFull);

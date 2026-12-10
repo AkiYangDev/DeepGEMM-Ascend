@@ -219,7 +219,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      low_latency: bool | None = None,
                      timer: torch.Tensor | None = None,
                      combine_urma: bool = False,
-                     before_launch=None) -> None:
+                     before_launch=None,
+                     shared_routed_post_scale: float | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
@@ -231,6 +232,11 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     Buffers configured with union_port_ids require explicit low_latency=True.
     `before_launch` runs after JIT compilation and immediately before the fused
     launch, allowing a caller to enqueue clock alignment on the current stream.
+
+    Set shared_routed_post_scale for SGLang shared-expert decode numerics.
+    This mode requires a finite scale, shared expert weights, and no RMSNorm.
+    All ranks must select the same numerical mode. A scale of 1 still selects
+    this mode, which applies route weights in Combine.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
     _C.fp8_fp4_mega_moe(
@@ -246,5 +252,6 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch
+        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch,
+        shared_routed_post_scale
     )
