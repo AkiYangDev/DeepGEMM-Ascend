@@ -29,7 +29,8 @@ template <uint32_t SHAPE_N, uint32_t SHAPE_K,
           uint32_t kNumTopk, uint32_t kNumSharedExperts, uint32_t kNumCachedDuplicates,
           bool kHasBias, bool kHasImageBias, bool kHasMask, bool kHasFixedRouting,
           bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kHasRandomRouting,
-          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline, bool kHashRouting = false, bool kFollowMhc = false>
+          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline, bool kHashRouting = false, bool kFollowMhc = false,
+          bool kRoundRobin = false>
 __aicore__ __forceinline__ void run_mega_gate(const layout::KernelArgs<bfloat16_t>& kernel_args) {
     const auto& gm_a = kernel_args.gm_a;
     const auto& gm_b = kernel_args.gm_b;
@@ -210,11 +211,19 @@ __aicore__ __forceinline__ void run_mega_gate(const layout::KernelArgs<bfloat16_
         const uint32_t aiv_id = asc_get_sub_block_id();
         set_intra_blocks<PIPE_V, 2, kWaveFlagBase>(aiv_id);
         const uint32_t aiv_idx = block_idx * 2 + aiv_id;
+        const int64_t live_rows = kRoundRobin and args.live_rows_i32 != nullptr ? int64_t(args.live_rows_i32[0]) :
+            kRoundRobin and args.live_rows_i64 != nullptr ? args.live_rows_i64[0] : int64_t(shape_m);
         // Single-wave, single-row routing leaves the remaining AIVs idle.
         if (kPipeline or kNumRows >= 2 or aiv_idx < shape_m) {
             ub_args->num_duplicate_experts = args.num_duplicate_experts;
             ub_args->ep_rank = args.ep_rank;
             ub_args->routed_scaling_factor = args.routed_scaling_factor;
+            if constexpr (kRoundRobin) {
+                ub_args->ep_size = args.ep_size;
+                ub_args->experts_per_rank = args.experts_per_rank;
+                ub_args->deal_offset = args.deal_offset;
+                ub_args->round_robin_weight = args.round_robin_weight;
+            }
             notify<PIPE_S, PIPE_V>(kArgsFull);
             wait<PIPE_S, PIPE_V>(kArgsFull);
         }
@@ -297,92 +306,108 @@ __aicore__ __forceinline__ void run_mega_gate(const layout::KernelArgs<bfloat16_
                                   reinterpret_cast<__gm__ uint8_t*>(args.image_token_mask + token_idx), 1, num_rows, num_rows);
                 if (token_idx == begin_token_idx + aiv_idx * num_local_tokens)
                     wait_intra_block(PIPE_MTE2, aiv_id, kWaveFlagBase + wave_idx % 2);
-                copy_gm_to_ub(scores, gm_d.index(token_idx, 0).ptr(), num_rows * kNumKSplits, SHAPE_N * sizeof(float),
-                              ub_layout.stride * sizeof(float), ub_layout.stride * sizeof(float));
-                if constexpr (ub_layout.num_row_list_bytes == 0 and (kHasMask or kHasRandomRouting or kHasFixedRouting or kHasImageBias)) {
+                if constexpr (not kRoundRobin)
+                    copy_gm_to_ub(scores, gm_d.index(token_idx, 0).ptr(), num_rows * kNumKSplits,
+                                  SHAPE_N * sizeof(float), ub_layout.stride * sizeof(float),
+                                  ub_layout.stride * sizeof(float));
+                if constexpr ((kRoundRobin and kHasMask) or
+                              (ub_layout.num_row_list_bytes == 0 and (kHasMask or kHasRandomRouting or kHasFixedRouting or kHasImageBias))) {
                     notify<PIPE_MTE2, PIPE_S>(kFlagsFull);
                     wait<PIPE_MTE2, PIPE_S>(kFlagsFull);
                 }
                 notify<PIPE_MTE2, PIPE_V>(kScoresFull);
                 wait<PIPE_MTE2, PIPE_V>(kScoresFull);
-                uint64_t active_rows = UINT64_MAX;
-                bool need_scores = true, need_random = false;
-                if constexpr (ub_layout.num_row_list_bytes != 0) {
-                    vf_classify<kHasImageBias, kHasMask, kHasFixedRouting, kHasRandomRouting,
-                                kNumRows, ub_layout.flags, ub_layout.row_list, kHashRouting>(num_rows);
-                    notify<PIPE_V, PIPE_S>(kResultReady);
-                    wait<PIPE_V, PIPE_S>(kResultReady);
-                    const auto num_routed_rows = reinterpret_cast<__ubuf__ uint32_t*>(ub_layout.row_list) + 5 * aligned(kNumRows, 8u);
-                    active_rows = uint64_t(num_routed_rows[6]) << 32 | num_routed_rows[5];
-                } else if constexpr (kHasMask or kHasRandomRouting) {
-                    need_scores = false;
-                    for (uint32_t row_idx = 0; row_idx < num_rows; ++ row_idx) {
-                        const bool active = not kHasMask or ub_flags[row_idx];
-                        const bool random = kHasRandomRouting and ub_flags[ub_layout.flag_stride + row_idx];
-                        need_scores |= active and not random;
-                        need_random |= active and random;
-                    }
-                }
-                // Preserve batched scoring; fuse a single row with its top-k consumer.
-                constexpr bool kFuseScore = kNumRows == 1 and not (kHasRandomRouting or kHasFixedRouting);
-                if constexpr (ub_layout.num_row_list_bytes == 0 and not kFuseScore) {
-                    if (need_scores) {
-                        vf_score<SHAPE_N, ub_layout.stride, kNumKSplits,
-                                 (kNumRows >= 4 and kNumTopk <= 10) ? 2 : 1>(scores.ptr(), num_rows, ub_status);
-                        asc_sync_pipe(PIPE_V);
-                    }
-                }
-                if constexpr (ub_layout.num_row_list_bytes == 0 and kHasRandomRouting) {
-                    if (need_random) {
-                        const uint32_t num_randoms = num_rows * ub_layout.num_randoms_per_row;
-                        AscendC::LocalTensor<uint32_t> randoms(AscendC::TPosition::VECCALC, ub_layout.random, num_randoms);
-                        const AscendC::PhiloxKey key{args.ep_rank, 0};
-                        const AscendC::PhiloxCounter counter{token_idx * (ub_layout.num_randoms_per_row / 4), 0, 0, 0};
-                        AscendC::PhiloxRandom(randoms, key, counter, num_randoms);
-                        asc_sync_pipe(PIPE_V);
-                    }
-                }
-                if constexpr (ub_layout.num_row_list_bytes != 0) {
-                    vf_route_packed<SHAPE_N, kNumTopk, kNumSharedExperts, kNumCachedDuplicates,
-                                    kHasBias, kHasImageBias, kHasMask, kHasFixedRouting,
-                                    kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting,
-                                    kNumRows, kNumKSplits>(token_idx, num_rows, active_rows);
-                } else {
-                    for (uint32_t row_idx = 0; row_idx < num_rows; row_idx += ub_layout.num_packed_rows) {
+                if constexpr (kRoundRobin) {
+                    for (uint32_t row_idx = 0; row_idx < num_rows; ++row_idx) {
+                        const uint32_t row = token_idx + row_idx;
                         const auto output = ub_selected + row_idx * ub_layout.output_stride / sizeof(int32_t);
-                        if constexpr (ub_layout.num_packed_rows > 1) {
-                            vf_gate_packed<SHAPE_N, kNumTopk, kNumSharedExperts, ub_layout.stride,
-                                           kNumCachedDuplicates, kHasPhysicalMap, kHasUnmappedOutput, ub_layout.packed_width>(
-                                scores.ptr() + row_idx * ub_layout.stride, ub_bias, kHasBias, output,
-                                ub_ranking, ub_map, reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args,
-                                ub_status + row_idx, token_idx + row_idx,
-                                min(ub_layout.num_packed_rows, num_rows - row_idx));
-                        } else if (kHasMask and not ub_flags[row_idx]) {
-                            vf_masked<kNumTopk, kNumSharedExperts, kHasUnmappedOutput>(output, ub_status + row_idx);
-                        } else if (kHasRandomRouting and ub_flags[ub_layout.flag_stride + row_idx]) {
-                            vf_random<SHAPE_N, kNumTopk, kNumSharedExperts, kHasPhysicalMap, kHasUnmappedOutput>(
-                                output, reinterpret_cast<__ubuf__ uint32_t*>(ub_counts),
-                                reinterpret_cast<__ubuf__ uint32_t*>(ub_layout.random) +
-                                    row_idx * ub_layout.num_randoms_per_row,
-                                ub_status + row_idx);
-                        } else {
-                            const bool image = kHasImageBias and ub_flags[3 * ub_layout.flag_stride + row_idx];
-                            const auto row_bias = image ? ub_bias + ub_layout.stride : ub_bias;
-                            if (kHashRouting or (kHasFixedRouting and ub_flags[2 * ub_layout.flag_stride + row_idx]))
-                                vf_gate<SHAPE_N, kNumTopk, kNumSharedExperts, kNumCachedDuplicates,
-                                        kHasPhysicalMap, kHasUnmappedOutput, true>(
-                                    scores.ptr() + row_idx * ub_layout.stride, nullptr, false, output, ub_ranking, ub_map,
-                                    reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args,
-                                    reinterpret_cast<__ubuf__ int64_t*>(
-                                        fixed.ptr() + row_idx * ub_layout.fixed_stride / sizeof(int32_t)),
-                                    ub_status + row_idx, token_idx + row_idx);
-                            else
-                                vf_gate<SHAPE_N, kNumTopk, kNumSharedExperts, kNumCachedDuplicates,
-                                        kHasPhysicalMap, kHasUnmappedOutput, false,
-                                        kFuseScore ? ub_layout.stride : 0, kNumKSplits>(
-                                    scores.ptr() + row_idx * ub_layout.stride, row_bias, kHasBias or image, output, ub_ranking, ub_map,
-                                    reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args, nullptr,
-                                    ub_status + row_idx, token_idx + row_idx);
+                        if (int64_t(row) >= live_rows or (kHasMask and not ub_flags[row_idx]))
+                            vf_masked<kNumTopk, 0, false>(output, ub_status + row_idx);
+                        else
+                            vf_round_robin<kNumTopk, kNumCachedDuplicates, kHasPhysicalMap>(
+                                output, ub_map, reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args,
+                                ub_status + row_idx, row);
+                    }
+                } else {
+                    uint64_t active_rows = UINT64_MAX;
+                    bool need_scores = true, need_random = false;
+                    if constexpr (ub_layout.num_row_list_bytes != 0) {
+                        vf_classify<kHasImageBias, kHasMask, kHasFixedRouting, kHasRandomRouting,
+                                    kNumRows, ub_layout.flags, ub_layout.row_list, kHashRouting>(num_rows);
+                        notify<PIPE_V, PIPE_S>(kResultReady);
+                        wait<PIPE_V, PIPE_S>(kResultReady);
+                        const auto num_routed_rows = reinterpret_cast<__ubuf__ uint32_t*>(ub_layout.row_list) + 5 * aligned(kNumRows, 8u);
+                        active_rows = uint64_t(num_routed_rows[6]) << 32 | num_routed_rows[5];
+                    } else if constexpr (kHasMask or kHasRandomRouting) {
+                        need_scores = false;
+                        for (uint32_t row_idx = 0; row_idx < num_rows; ++ row_idx) {
+                            const bool active = not kHasMask or ub_flags[row_idx];
+                            const bool random = kHasRandomRouting and ub_flags[ub_layout.flag_stride + row_idx];
+                            need_scores |= active and not random;
+                            need_random |= active and random;
+                        }
+                    }
+                    // Preserve batched scoring; fuse a single row with its top-k consumer.
+                    constexpr bool kFuseScore = kNumRows == 1 and not (kHasRandomRouting or kHasFixedRouting);
+                    if constexpr (ub_layout.num_row_list_bytes == 0 and not kFuseScore) {
+                        if (need_scores) {
+                            vf_score<SHAPE_N, ub_layout.stride, kNumKSplits,
+                                     (kNumRows >= 4 and kNumTopk <= 10) ? 2 : 1>(scores.ptr(), num_rows, ub_status);
+                            asc_sync_pipe(PIPE_V);
+                        }
+                    }
+                    if constexpr (ub_layout.num_row_list_bytes == 0 and kHasRandomRouting) {
+                        if (need_random) {
+                            const uint32_t num_randoms = num_rows * ub_layout.num_randoms_per_row;
+                            AscendC::LocalTensor<uint32_t> randoms(AscendC::TPosition::VECCALC, ub_layout.random, num_randoms);
+                            const AscendC::PhiloxKey key{args.ep_rank, 0};
+                            const AscendC::PhiloxCounter counter{token_idx * (ub_layout.num_randoms_per_row / 4), 0, 0, 0};
+                            AscendC::PhiloxRandom(randoms, key, counter, num_randoms);
+                            asc_sync_pipe(PIPE_V);
+                        }
+                    }
+                    if constexpr (ub_layout.num_row_list_bytes != 0) {
+                        vf_route_packed<SHAPE_N, kNumTopk, kNumSharedExperts, kNumCachedDuplicates,
+                                        kHasBias, kHasImageBias, kHasMask, kHasFixedRouting,
+                                        kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting,
+                                        kNumRows, kNumKSplits>(token_idx, num_rows, active_rows);
+                    } else {
+                        for (uint32_t row_idx = 0; row_idx < num_rows; row_idx += ub_layout.num_packed_rows) {
+                            const auto output = ub_selected + row_idx * ub_layout.output_stride / sizeof(int32_t);
+                            if constexpr (ub_layout.num_packed_rows > 1) {
+                                vf_gate_packed<SHAPE_N, kNumTopk, kNumSharedExperts, ub_layout.stride,
+                                               kNumCachedDuplicates, kHasPhysicalMap, kHasUnmappedOutput, ub_layout.packed_width>(
+                                    scores.ptr() + row_idx * ub_layout.stride, ub_bias, kHasBias, output,
+                                    ub_ranking, ub_map, reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args,
+                                    ub_status + row_idx, token_idx + row_idx,
+                                    min(ub_layout.num_packed_rows, num_rows - row_idx));
+                            } else if (kHasMask and not ub_flags[row_idx]) {
+                                vf_masked<kNumTopk, kNumSharedExperts, kHasUnmappedOutput>(output, ub_status + row_idx);
+                            } else if (kHasRandomRouting and ub_flags[ub_layout.flag_stride + row_idx]) {
+                                vf_random<SHAPE_N, kNumTopk, kNumSharedExperts, kHasPhysicalMap, kHasUnmappedOutput>(
+                                    output, reinterpret_cast<__ubuf__ uint32_t*>(ub_counts),
+                                    reinterpret_cast<__ubuf__ uint32_t*>(ub_layout.random) +
+                                        row_idx * ub_layout.num_randoms_per_row,
+                                    ub_status + row_idx);
+                            } else {
+                                const bool image = kHasImageBias and ub_flags[3 * ub_layout.flag_stride + row_idx];
+                                const auto row_bias = image ? ub_bias + ub_layout.stride : ub_bias;
+                                if (kHashRouting or (kHasFixedRouting and ub_flags[2 * ub_layout.flag_stride + row_idx]))
+                                    vf_gate<SHAPE_N, kNumTopk, kNumSharedExperts, kNumCachedDuplicates,
+                                            kHasPhysicalMap, kHasUnmappedOutput, true>(
+                                        scores.ptr() + row_idx * ub_layout.stride, nullptr, false, output, ub_ranking, ub_map,
+                                        reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args,
+                                        reinterpret_cast<__ubuf__ int64_t*>(
+                                            fixed.ptr() + row_idx * ub_layout.fixed_stride / sizeof(int32_t)),
+                                        ub_status + row_idx, token_idx + row_idx);
+                                else
+                                    vf_gate<SHAPE_N, kNumTopk, kNumSharedExperts, kNumCachedDuplicates,
+                                            kHasPhysicalMap, kHasUnmappedOutput, false,
+                                            kFuseScore ? ub_layout.stride : 0, kNumKSplits>(
+                                        scores.ptr() + row_idx * ub_layout.stride, row_bias, kHasBias or image, output, ub_ranking, ub_map,
+                                        reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args, nullptr,
+                                        ub_status + row_idx, token_idx + row_idx);
+                            }
                         }
                     }
                 }
@@ -461,14 +486,14 @@ template <uint32_t SHAPE_N, uint32_t SHAPE_K,
           uint32_t kNumTopk, uint32_t kNumSharedExperts, uint32_t kNumCachedDuplicates,
           bool kHasBias, bool kHasImageBias, bool kHasMask, bool kHasFixedRouting,
           bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kHasRandomRouting,
-          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline, bool kHashRouting = false>
+          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline, bool kHashRouting = false, bool kRoundRobin = false>
 __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
     asc_init();
     run_mega_gate<SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N, BLOCK_K, MAD_M, MAD_N, MAD_K,
                   kNumL1Stages, kNumL0Stages, kNumAICores, kL2CtrlA, kL2CtrlB,
                   kNumTopk, kNumSharedExperts, kNumCachedDuplicates, kHasBias, kHasImageBias, kHasMask,
                   kHasFixedRouting, kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting,
-                  kNumRows, kNumKSplits, kPipeline, kHashRouting>(
+                  kNumRows, kNumKSplits, kPipeline, kHashRouting, false, kRoundRobin>(
         get_replicated_args<layout::KernelArgs<bfloat16_t>>());
 }
 

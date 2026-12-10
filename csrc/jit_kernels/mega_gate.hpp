@@ -24,6 +24,7 @@ struct MegaGateArgs {
     uint32_t num_topk, num_shared_experts, num_k_splits, num_fixed_rows;
     bool has_bias, has_image_bias, has_mask, has_fixed_routing;
     bool has_physical_map, has_unmapped_output, has_random_routing, has_hash_routing;
+    bool round_robin;
 };
 
 static void launch_mega_gate(const MegaGateArgs& args,
@@ -85,7 +86,7 @@ static void __instantiate() {{
         {}, {},
         {}, {}, {},
         {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, {}>);
+        {}, {}, {}, {}{}>);
 }}
 
 )",
@@ -97,7 +98,8 @@ static void __instantiate() {{
         config.l2_ctrl_a, config.l2_ctrl_b,
         args.num_topk, args.num_shared_experts, num_cached_duplicates,
         has_bias, has_image_bias, has_mask, has_fixed_routing,
-        has_physical_map, has_unmapped_output, has_random_routing, num_rows, args.num_k_splits, pipeline, args.has_hash_routing);
+        has_physical_map, has_unmapped_output, has_random_routing, num_rows, args.num_k_splits, pipeline, args.has_hash_routing,
+        mhc_args != nullptr ? "" : (args.round_robin ? ", true" : ", false"));
     // Bisheng 15 VF-call loop specialization allocates a stack for the single-row gate.
     const deep_jit::Ascend::CompilerOptions compiler_options{
         .optimize_level = mhc_args != nullptr ? std::optional<std::string>{"3"} : std::nullopt,

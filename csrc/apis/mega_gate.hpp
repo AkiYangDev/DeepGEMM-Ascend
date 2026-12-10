@@ -27,7 +27,10 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     const std::optional<torch::Tensor>& to_physical_map, const std::optional<torch::Tensor>& logical_count,
     const std::optional<torch::Tensor>& unmapped_topk_idx, const std::optional<torch::Tensor>& force_random,
     const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out,
-    const std::optional<torch::Tensor>& hash_topk_ids, MhcArgs&&... mhc_args) {
+    const std::optional<torch::Tensor>& hash_topk_ids,
+    bool round_robin, uint32_t ep_size, uint64_t deal_offset, double override_weight_scale,
+    const std::optional<torch::Tensor>& num_token_non_padded,
+    MhcArgs&&... mhc_args) {
     // Config checks
     DJ_HOST_ASSERT(x.dim() == 2 and weight.dim() == 2);
     DJ_HOST_ASSERT(x.device().type() == c10::DeviceType::PrivateUse1 or (runtime->get_dry_run() and x.is_meta()));
@@ -66,6 +69,18 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     DJ_HOST_ASSERT(not fix_routing_mask.has_value() or unmapped_topk_idx.has_value());
     DJ_HOST_ASSERT(not hash_topk_ids or (not fix_routing_mask and not unmapped_topk_idx),
                    "hash_topk_ids cannot be combined with fix_routing_mask or unmapped_topk_idx");
+    if (round_robin) {
+        DJ_HOST_ASSERT(ep_size > 0 and n % ep_size == 0 and std::isfinite(override_weight_scale));
+        DJ_HOST_ASSERT(num_shared_experts == 0 and not fix_routing_mask and not unmapped_topk_idx
+                       and not force_random and not hash_topk_ids,
+                       "Round-robin requires plain routed slots without a competing routing override");
+    }
+    if (num_token_non_padded) {
+        const auto& count = *num_token_non_padded;
+        DJ_HOST_ASSERT(round_robin and count.device() == x.device() and count.numel() == 1
+                       and count.is_contiguous() and
+                       (count.scalar_type() == torch::kInt or count.scalar_type() == torch::kLong));
+    }
     const auto& fixed_ids = hash_topk_ids ? hash_topk_ids : unmapped_topk_idx;
     if (fixed_ids.has_value()) {
         check_tensor(*fixed_ids, torch::kLong, {m, num_topk}, false);
@@ -124,6 +139,14 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
             .num_duplicate_experts = to_physical_map.has_value() ? static_cast<uint32_t>(to_physical_map->size(1)) : 0u,
             .ep_rank = static_cast<uint32_t>(ep_rank),
             .routed_scaling_factor = routed_scaling_factor,
+            .live_rows_i32 = num_token_non_padded and num_token_non_padded->scalar_type() == torch::kInt
+                ? num_token_non_padded->data_ptr<int32_t>() : nullptr,
+            .live_rows_i64 = num_token_non_padded and num_token_non_padded->scalar_type() == torch::kLong
+                ? num_token_non_padded->data_ptr<int64_t>() : nullptr,
+            .ep_size = round_robin ? ep_size : 1u,
+            .experts_per_rank = round_robin ? static_cast<uint32_t>(n / ep_size) : 0u,
+            .deal_offset = round_robin ? static_cast<uint32_t>(deal_offset % n) : 0u,
+            .round_robin_weight = round_robin ? static_cast<float>(override_weight_scale / num_topk) : 0.0f,
         },
         .num_tokens = static_cast<uint32_t>(m),
         .num_experts = static_cast<uint32_t>(n),
@@ -140,6 +163,7 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
         .has_unmapped_output = unmapped_topk_idx.has_value(),
         .has_random_routing = force_random.has_value(),
         .has_hash_routing = hash_topk_ids.has_value(),
+        .round_robin = round_robin,
     }, std::forward<MhcArgs>(mhc_args)...);
     return {topk_idx, topk_weights};
 }
@@ -151,11 +175,14 @@ static std::tuple<torch::Tensor, torch::Tensor> sglang_bf16_mega_gate(
     const std::optional<torch::Tensor>& image_bias, const std::optional<torch::Tensor>& image_token_mask,
     const std::optional<torch::Tensor>& valid_token_mask, const std::optional<torch::Tensor>& hash_topk_ids,
     const std::optional<torch::Tensor>& to_physical_map, const std::optional<torch::Tensor>& logical_count,
-    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out) {
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out,
+    bool round_robin, uint32_t ep_size, uint64_t deal_offset, double override_weight_scale,
+    const std::optional<torch::Tensor>& num_token_non_padded) {
     auto [ids, weights] = bf16_mega_gate(
         x, weight, num_topk, false, 0, routed_scaling_factor, ep_rank, "sqrtsoftplus",
         valid_token_mask, bias, image_bias, image_token_mask, std::nullopt,
-        to_physical_map, logical_count, std::nullopt, std::nullopt, out, hash_topk_ids);
+        to_physical_map, logical_count, std::nullopt, std::nullopt, out, hash_topk_ids,
+        round_robin, ep_size, deal_offset, override_weight_scale, num_token_non_padded);
     return {weights, ids};
 }
 
@@ -168,14 +195,18 @@ static void register_apis(py::module_& m) {
           py::arg("fix_routing_mask") = std::nullopt, py::arg("to_physical_map") = std::nullopt,
           py::arg("logical_count") = std::nullopt, py::arg("unmapped_topk_idx") = std::nullopt,
           py::arg("force_random") = std::nullopt, py::arg("out") = std::nullopt,
-          py::arg("hash_topk_ids") = std::nullopt);
+          py::arg("hash_topk_ids") = std::nullopt,
+          py::arg("round_robin") = false, py::arg("ep_size") = 1, py::arg("deal_offset") = 0,
+          py::arg("override_weight_scale") = 1.0, py::arg("num_token_non_padded") = std::nullopt);
     m.def("bf16_mega_gate", &sglang_bf16_mega_gate,
           py::arg("x"), py::arg("weight"), py::arg("num_topk"), py::kw_only(),
           py::arg("routed_scaling_factor"), py::arg("ep_rank"),
           py::arg("bias") = std::nullopt, py::arg("image_bias") = std::nullopt,
           py::arg("image_token_mask") = std::nullopt, py::arg("valid_token_mask") = std::nullopt,
           py::arg("hash_topk_ids") = std::nullopt, py::arg("to_physical_map") = std::nullopt,
-          py::arg("logical_count") = std::nullopt, py::arg("out") = std::nullopt);
+          py::arg("logical_count") = std::nullopt, py::arg("out") = std::nullopt,
+          py::arg("round_robin") = false, py::arg("ep_size") = 1, py::arg("deal_offset") = 0,
+          py::arg("override_weight_scale") = 1.0, py::arg("num_token_non_padded") = std::nullopt);
 }
 
 } // namespace deep_gemm::mega_gate

@@ -299,6 +299,54 @@ __simd_vf__ inline void vf_gate(
     asc_storealign_1st(status, errors);
 }
 
+// The simulator deals consecutive routed slots across EP ranks, then across
+// the experts within each rank. Physical mapping is shared with ordinary routing.
+template <uint32_t kNumTopk, uint32_t kNumCached, bool kHasPhysicalMap>
+__simd_vf__ inline void vf_round_robin(
+    __ubuf__ int32_t* output, __ubuf__ int32_t* map, __ubuf__ uint32_t* counts,
+    __ubuf__ layout::GateArgs* args, __ubuf__ uint32_t* status, uint32_t token_idx) {
+    constexpr uint32_t kWeightsOffset = aligned(kNumTopk * sizeof(int64_t), 32u) / sizeof(float);
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    uint32_t count = kNumTopk;
+    const auto top_mask = asc_update_mask_b32(count);
+    count = 2 * kNumTopk;
+    const auto index_mask = asc_update_mask_b32(count);
+    vector_uint32_t deal, offset, ep_size, experts_per_rank, quotient, product, rank, expert;
+    asc_arange(reinterpret_cast<vector_int32_t&>(deal), int32_t(token_idx * kNumTopk));
+    asc_loadalign_brc(offset, &args->deal_offset);
+    asc_loadalign_brc(ep_size, &args->ep_size);
+    asc_loadalign_brc(experts_per_rank, &args->experts_per_rank);
+    asc_add(deal, deal, offset, top_mask);
+    asc_div(quotient, deal, ep_size, top_mask);
+    asc_mul(product, quotient, ep_size, top_mask);
+    asc_sub(rank, deal, product, top_mask);
+    asc_div(expert, quotient, experts_per_rank, top_mask);
+    asc_mul(product, expert, experts_per_rank, top_mask);
+    asc_sub(expert, quotient, product, top_mask);
+    asc_mul(rank, rank, experts_per_rank, top_mask);
+    asc_add(expert, rank, expert, top_mask);
+
+    vector_float weights;
+    asc_loadalign_brc(weights, &args->round_robin_weight);
+    asc_storealign(reinterpret_cast<__ubuf__ float*>(output + kWeightsOffset), weights, top_mask);
+    vector_uint32_t zeros, errors, missing;
+    asc_duplicate_scalar(zeros, 0u);
+    errors = missing = zeros;
+    auto& logical = reinterpret_cast<vector_int32_t&>(expert);
+    vector_int32_t high = reinterpret_cast<vector_int32_t&>(zeros);
+    if constexpr (kHasPhysicalMap) {
+        vector_uint32_t token;
+        asc_duplicate_scalar(token, token_idx);
+        map_experts<kNumCached>(map, counts, args, logical, high, errors, missing, token, top_mask);
+    }
+    store_indices(output, logical, high, index_mask);
+    asc_reduce_sum(errors, errors, mask);
+    asc_mul_scalar(errors, errors, 2u, mask);
+    asc_reduce_max(missing, missing, mask);
+    asc_add(errors, errors, missing, mask);
+    asc_storealign_1st(status, errors);
+}
+
 template <uint32_t kNumTopk, uint32_t kNumShared, bool kHasUnmappedOutput>
 __simd_vf__ inline void vf_masked(__ubuf__ int32_t* output, __ubuf__ uint32_t* status) {
     constexpr uint32_t kNumPhysicalTopk = kNumTopk + kNumShared;
