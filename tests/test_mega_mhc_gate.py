@@ -111,6 +111,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
+    torch.npu.set_device(0)
+    available_cores = deep_gemm.get_num_sms()
+    if available_cores < 32:
+        raise RuntimeError(f"32 AICs required for this comparison, runtime exposes {available_cores}")
+    if available_cores > 32:
+        deep_gemm.set_num_sms(32)
+    print(f"using 32 AICs of {available_cores} available", flush=True)
     torch.manual_seed(23)
     for hash_routing, replicas in ((False, False), (False, True), (True, True)):
         run_case(hash_routing=hash_routing, replicas=replicas, profile=args.profile and not replicas)
