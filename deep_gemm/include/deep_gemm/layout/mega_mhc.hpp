@@ -22,6 +22,12 @@ constexpr uint32_t kNumKSplits = 8;
 // Split-K partitions
 static_assert(kNumKSplits > 0 && kNumAICores >= kNumKSplits && kNumAICores % kNumKSplits == 0);
 constexpr uint32_t kNumAIVCores = kNumAICores * kNumSubAIVs;
+
+// Intra-block and FFTS slots used after the mHC phase of the fused kernel.
+constexpr uint32_t kGateInputReadyFlag = 13;
+constexpr uint32_t kGateWaveFlagBase = 14;
+constexpr uint32_t kGateInputBarrier = 3;
+constexpr uint32_t kGateWaveBarrierBase = 4;
 constexpr uint32_t kNumAICoresPerSplit = kNumAICores / kNumKSplits;
 
 // Fixed Prenorm L0C residency budget per AIC, independent of the M block size

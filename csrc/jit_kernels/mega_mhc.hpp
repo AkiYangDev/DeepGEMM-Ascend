@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <c10/core/DeviceGuard.h>
 #include <torch/torch.h>
@@ -58,7 +59,8 @@ static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residua
                             const torch::Tensor& shifted_prev_mix,
                             const torch::Tensor& rmsnorm_weight, float rmsnorm_eps, float rmsnorm_scale,
                             const std::optional<torch::Tensor>& y_bf16, const std::optional<torch::Tensor>& y_fp8,
-                            const std::optional<torch::Tensor>& y_sf) {
+                            const std::optional<torch::Tensor>& y_sf,
+                            const std::function<void(const layout::mega_mhc::KernelArgs&)>& fused_launch = {}) {
     using namespace layout::mega_mhc;
 
     const auto shape_m = x.size(0);
@@ -79,27 +81,15 @@ static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residua
     // Keep early BF16/SF stores independent of the RMS workspace layout
     const bool split_norm_quant = y_bf16.has_value() and y_fp8.has_value() and mix_on_tail_aivs;
     const bool full_m_blocks = shape_m % block_m == 0;
-    const auto code = std::format(R"(
-#include <deep_gemm/mega_mhc.hpp>
-
-static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_mhc::mega_mhc_kernel<
-        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
-}}
-)", shape_h * kNumRoutes, norm_block_h, num_l1_coeff_stages,
-        is_sf_row_major, y_bf16.has_value(), y_fp8.has_value(), epilogue_block_m, mix_on_tail_aivs, block_m, split_norm_quant, full_m_blocks);
-    if (runtime->get_dry_run()) {
-        jit->compile_without_load("mega_mhc", code, {.optimize_level = "3"});
-        return;
-    }
-    const auto kernel = jit->compile("mega_mhc", code, {.optimize_level = "3"});
-
     const MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits> workspace_layout(shape_m);
     // Shifted needs intermediate BF16 Y even when only FP8 is requested
     const uint64_t num_y_bytes = !y_bf16.has_value() ? uint64_t(shape_m) * shape_h * sizeof(uint16_t) : 0;
-    const auto workspace = torch::empty({static_cast<int64_t>(workspace_layout.num_bytes + num_y_bytes)}, x.options().dtype(torch::kByte));
+    const bool dry_run = runtime->get_dry_run();
+    const auto workspace = dry_run ? torch::Tensor{} :
+        torch::empty({static_cast<int64_t>(workspace_layout.num_bytes + num_y_bytes)}, x.options().dtype(torch::kByte));
+    const auto workspace_addr = dry_run ? uintptr_t{0} : reinterpret_cast<uintptr_t>(workspace.data_ptr());
     const uintptr_t y_bf16_addr = y_bf16.has_value() ? reinterpret_cast<uintptr_t>(y_bf16->data_ptr()) :
-        reinterpret_cast<uintptr_t>(workspace.data_ptr()) + workspace_layout.num_bytes;
+        workspace_addr + workspace_layout.num_bytes;
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS"))
         printf("%s\n", std::format("Mega shifted mHC: M={}, H={}, cores={}, workspace={} bytes",
                                    shape_m, shape_h, num_ai_cores, workspace_layout.num_bytes + num_y_bytes).c_str());
@@ -122,16 +112,37 @@ static void __instantiate() {{
         .y_sf = gm_ptr<uint16_t>{static_cast<uint64_t>(shape_h / MX_SF_DIVISOR), y_sf.has_value() ? reinterpret_cast<uintptr_t>(y_sf->data_ptr()) : 0},
         .y_sf_stride = y_sf.has_value() ? static_cast<uint32_t>(y_sf->stride(is_sf_row_major ? 0 : 1)) : 0u};
 
-    launch_replicated(kernel, {.num_blocks = static_cast<int>(num_ai_cores)}, KernelArgs{
+    const KernelArgs kernel_args{
         .gm_residual = gm_ptr<uint16_t>{static_cast<uint64_t>(kNumRoutes * shape_h), reinterpret_cast<uintptr_t>(residual.data_ptr())},
         .gm_fn = gm_ptr<float>{static_cast<uint64_t>(kNumRoutes * shape_h), reinterpret_cast<uintptr_t>(fn.data_ptr())},
-        .workspace = reinterpret_cast<float*>(workspace.data_ptr()),
+        .workspace = reinterpret_cast<float*>(workspace_addr),
         .norm_args = norm_args,
         .gm_layer_input = gm_ptr<uint16_t>{static_cast<uint64_t>(shape_h), reinterpret_cast<uintptr_t>(x.data_ptr())},
         .gm_shifted_prev_mix = gm_ptr<float>{kNumRoutes, reinterpret_cast<uintptr_t>(shifted_prev_mix.data_ptr())},
         .gm_post_mix = gm_ptr<float>{kNumRoutes, reinterpret_cast<uintptr_t>(post_mix.data_ptr())},
         .gm_comb_res_mix = gm_ptr<float>{kNumRoutes, reinterpret_cast<uintptr_t>(comb_res_mix.data_ptr()), kNumRoutes * kNumRoutes},
-        .mix_args = mix_args});
+        .mix_args = mix_args};
+
+    if (fused_launch) {
+        fused_launch(kernel_args);
+        return;
+    }
+    const auto code = std::format(R"(
+#include <deep_gemm/mega_mhc.hpp>
+
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_mhc::mega_mhc_kernel<
+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+}}
+)", shape_h * kNumRoutes, norm_block_h, num_l1_coeff_stages,
+        is_sf_row_major, y_bf16.has_value(), y_fp8.has_value(), epilogue_block_m, mix_on_tail_aivs, block_m, split_norm_quant, full_m_blocks);
+    if (runtime->get_dry_run()) {
+        jit->compile_without_load("mega_mhc", code, {.optimize_level = "3"});
+        return;
+    }
+    const auto kernel = jit->compile("mega_mhc", code, {.optimize_level = "3"});
+
+    launch_replicated(kernel, {.num_blocks = static_cast<int>(num_ai_cores)}, kernel_args);
 }
 
 } // namespace deep_gemm::mega_mhc

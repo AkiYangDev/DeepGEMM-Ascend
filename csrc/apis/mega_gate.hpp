@@ -17,6 +17,7 @@ namespace deep_gemm::mega_gate {
 
 namespace py = pybind11;
 
+template <typename... MhcArgs>
 static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     const torch::Tensor& x, const torch::Tensor& weight, uint32_t num_topk,
     bool use_shared_as_routed, uint32_t num_shared_experts, float routed_scaling_factor, int ep_rank,
@@ -26,7 +27,7 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     const std::optional<torch::Tensor>& to_physical_map, const std::optional<torch::Tensor>& logical_count,
     const std::optional<torch::Tensor>& unmapped_topk_idx, const std::optional<torch::Tensor>& force_random,
     const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out,
-    const std::optional<torch::Tensor>& hash_topk_ids) {
+    const std::optional<torch::Tensor>& hash_topk_ids, MhcArgs&&... mhc_args) {
     // Config checks
     DJ_HOST_ASSERT(x.dim() == 2 and weight.dim() == 2);
     DJ_HOST_ASSERT(x.device().type() == c10::DeviceType::PrivateUse1 or (runtime->get_dry_run() and x.is_meta()));
@@ -113,7 +114,7 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
             .to_physical_map = to_physical_map.has_value() ? static_cast<int32_t*>(to_physical_map->data_ptr()) : nullptr,
             .logical_count = logical_count.has_value() ? static_cast<int32_t*>(logical_count->data_ptr()) : nullptr,
             .topk_idx = static_cast<int64_t*>(topk_idx.data_ptr()),
-            .unmapped_topk_idx = fixed_ids ? fixed_ids->data_ptr<int64_t>() : nullptr,
+            .unmapped_topk_idx = fixed_ids ? static_cast<int64_t*>(fixed_ids->data_ptr()) : nullptr,
             .topk_weights = static_cast<float*>(topk_weights.data_ptr()),
             .force_random = force_random.has_value() ? static_cast<bool*>(force_random->data_ptr()) : nullptr,
             .unmapped_topk_idx_stride = fixed_ids ? static_cast<uint64_t>(fixed_ids->stride(0)) : num_topk,
@@ -136,7 +137,7 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
         .has_unmapped_output = unmapped_topk_idx.has_value(),
         .has_random_routing = force_random.has_value(),
         .has_hash_routing = hash_topk_ids.has_value(),
-    });
+    }, std::forward<MhcArgs>(mhc_args)...);
     return {topk_idx, topk_weights};
 }
 
@@ -156,7 +157,7 @@ static std::tuple<torch::Tensor, torch::Tensor> sglang_bf16_mega_gate(
 }
 
 static void register_apis(py::module_& m) {
-    m.def("bf16_mega_gate", &bf16_mega_gate,
+    m.def("bf16_mega_gate", &bf16_mega_gate<>,
           py::arg("x"), py::arg("weight"), py::arg("num_topk"), py::arg("use_shared_as_routed"),
           py::arg("num_shared_experts"), py::arg("routed_scaling_factor"), py::arg("ep_rank"),
           py::arg("scoring_func") = "sqrtsoftplus", py::arg("mask") = std::nullopt, py::arg("bias") = std::nullopt,
