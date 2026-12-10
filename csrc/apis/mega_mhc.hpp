@@ -175,7 +175,7 @@ static void mega_mhc(const torch::Tensor& x,
                 *y_bf16, gate->weight, gate->topk, false, 0, gate->routed_scaling_factor, gate->ep_rank,
                 "sqrtsoftplus", gate->mask, gate->bias, gate->image_bias, gate->image_token_mask, std::nullopt,
                 gate->to_physical_map, gate->logical_count, std::nullopt, std::nullopt, gate->out,
-                gate->hash_topk_ids, &mhc_args);
+                gate->hash_topk_ids, false, 1, 0, 1.0, std::nullopt, &mhc_args);
         };
     }
     if (num_tokens == 0)

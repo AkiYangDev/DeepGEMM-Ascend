@@ -22,6 +22,12 @@ struct GateArgs {
     uint32_t num_duplicate_experts;
     uint32_t ep_rank;
     float routed_scaling_factor;
+    __gm__ const int32_t* live_rows_i32;
+    __gm__ const int64_t* live_rows_i64;
+    uint32_t ep_size;
+    uint32_t experts_per_rank;
+    uint32_t deal_offset;
+    float round_robin_weight;
 };
 
 // Shared host/device argument record replicated per slice by launch_replicated().
