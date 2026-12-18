@@ -28,6 +28,8 @@ constexpr uint32_t kJettyCacheBytesPerCore = 3200;
 
 // SIMT threads per metadata VF
 constexpr uint32_t kNumDispatchThreads = 512;
+constexpr uint32_t kDispatchWarpSize = 32;
+constexpr uint32_t kDispatchWarps = kNumDispatchThreads / kDispatchWarpSize;
 
 // Packed count: arrivals [31:24], value [23:0]
 constexpr uint32_t kCountArrivalBit = 1u << 24;
@@ -173,6 +175,27 @@ struct Config {
 
     const uint32_t num_max_shared_m_blocks = num_shared_experts > 0 ? ceil_div(num_max_tokens_per_rank, BLOCK_M) : 0;
     const uint64_t num_full_pool_rows = get_num_max_m_blocks() * BLOCK_M;
+
+    // Each metadata core owns two whole ranks. One warp publishes both
+    // ranks' standalone counts. LL routes each token at most once per expert.
+    constexpr __aicore__ bool supports_slot_table() const {
+        if (num_ranks != kPacketRanks || num_ranks != 2 * kNumAICores ||
+            num_experts == 0 || num_experts > kNumMaxExperts || num_experts % num_ranks != 0 ||
+            num_max_tokens_per_rank > kPacketMaxTokens || num_src_slots_per_expert > 65536 ||
+            pod_union_sync != PodUnionSync::kOff || native_a4)
+            return false;
+        const uint32_t local_experts = 2 * (num_experts / num_ranks);
+        const uint64_t scratch = (uint64_t{local_experts} * num_max_tokens_per_rank + num_experts) *
+                                 sizeof(uint32_t) + (num_ranks + 4) * sizeof(int64_t);
+        return local_experts <= kDispatchWarpSize && scratch <= UBSizeBytes;
+    }
+
+    // Reserve the last warp for counts. A second wave of route stores can
+    // reuse these warps after the two first-expert packets have been sent.
+    constexpr __aicore__ uint32_t second_packet_warp() const {
+        const uint32_t per_rank = num_experts / num_ranks;
+        return per_rank < kDispatchWarps - 1 ? per_rank : 1u;
+    }
 
     // Size from the registered limit, not active T
     const uint64_t num_ring_rows = static_cast<uint64_t>(get_num_ring_blocks()) * BLOCK_M;

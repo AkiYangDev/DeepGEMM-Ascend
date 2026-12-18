@@ -30,7 +30,7 @@ constexpr bool kPackedCombine = false;
 #endif
 
 template <const auto& W, bool LL>
-constexpr bool kSmallReset = comm::kUseSlotTable<W, LL> and W.config.hidden == 5120 and
+constexpr bool kSmallReset = LL and comm::kTunedSmallBatch<W> and
     W.config.num_max_tokens_per_rank <= layout::BLOCK_M and W.combine_geometry.hidden == W.config.hidden and
     W.combine_geometry.topk == W.config.num_topk and W.combine_geometry.tokens == 1024;
 
@@ -1642,8 +1642,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr uint32_t kNumUBAlignmentBytes = 32;
 
     constexpr bool kSlots = comm::kUseSlotTable<kWorkspace, kLowLatency>;
-    constexpr uint32_t kPullDepth = kSlots ? 5 : kNumPullStages;
-    static_assert(kPullDepth + kMaxReduceStages <= kNumPipeEvents);
     // AIV1 UB with early reduction (bytes); H=hidden
     // Region        Buffers  Bytes/buffer
     // FIX accum           2  STORE_BLOCK_M * BLOCK_N * 2
@@ -1663,8 +1661,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr ub_ptr<int16_t> ub_output_sf(kNumOutputSFPairs, STORE_BLOCK_M, ub_route_weights.offset(1));
 
     constexpr ub_ptr<float8_e4m3_t> ub_pull_token(1, kConfig.hidden, ub_output_sf.offset(kNumEpilogueStages));
-    constexpr ub_ptr<int16_t> ub_pull_sf(1, aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes) / sizeof(int16_t),
-                                         ub_pull_token.offset(kPullDepth));
+    constexpr uint32_t kPullSFBytes = aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes);
+#if DEEP_GEMM_COMBINE_URMA
+    // Keep slot routing even if five pull buffers would crowd out the URMA queue.
+    constexpr uint32_t kDeepPull = 5;
+    constexpr auto kDeepPeers = aligned(ub_pull_token.offset(kDeepPull) + kDeepPull * kPullSFBytes, kNumUBAlignmentBytes);
+    constexpr auto kDeepProgress = aligned(kDeepPeers + kConfig.num_ranks * sizeof(int64_t), kNumUBAlignmentBytes);
+    constexpr auto kDeepJetty = aligned(kDeepProgress + kNumUBAlignmentBytes +
+        kNumPushStagesWithEarlyReduce * kConfig.hidden * sizeof(bfloat16_t), uint32_t{32});
+    constexpr auto kDeepWqe = aligned(kDeepJetty + sizeof(urma::State<kConfig.num_ranks>), uint32_t{64});
+    constexpr bool kDeepFits = kDeepWqe + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= UBSizeBytes;
+    constexpr uint32_t kPullDepth = kSlots && kDeepFits ? kDeepPull : kNumPullStages;
+#else
+    constexpr uint32_t kPullDepth = kNumPullStages;
+#endif
+    static_assert(kPullDepth + kMaxReduceStages <= kNumPipeEvents);
+    constexpr ub_ptr<int16_t> ub_pull_sf(1, kPullSFBytes / sizeof(int16_t), ub_pull_token.offset(kPullDepth));
 
     constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_sf.offset(kPullDepth), kNumUBAlignmentBytes));
 
@@ -1714,6 +1726,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
     constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
     static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);
+    static_assert(kPullDepth != kDeepPull || wqe_addr == kDeepWqe);
     static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= UBSizeBytes);
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
     const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);

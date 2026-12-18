@@ -29,15 +29,49 @@ constexpr bool disjoint_packets() {
 }
 static_assert(disjoint_packets());
 
-constexpr bool slot_capacity(uint32_t bs) {
-    const layout::Workspace w{{64, 384, 1, bs, 6, 5120, 2304}};
+constexpr bool slot_capacity(uint32_t bs, uint32_t experts = 384, uint32_t topk = 6,
+                             uint32_t shared = 1, uint32_t h = 5120, uint32_t i = 2304) {
+    const layout::Workspace w{{64, experts, shared, bs, topk, h, i}};
     const auto& c = w.config;
-    const uint64_t slots = 6ull * c.num_ranks * c.num_src_slots_per_expert;
+    const uint64_t slots = uint64_t{experts / c.num_ranks} * c.num_ranks * c.num_src_slots_per_expert;
+    if (!c.supports_slot_table()) return false;
     return slots == c.num_src_indices && c.num_src_slots_per_expert < 65536 &&
            w.expert_token_topk_idx.offset + slots * sizeof(uint32_t) <= w.input.acts.data.offset;
 }
 static_assert(slot_capacity(32) && slot_capacity(64) && slot_capacity(128) && slot_capacity(256));
 static_assert(slot_capacity(512) && slot_capacity(1024));
+
+static_assert(slot_capacity(96, 576, 8, 1, 7168, 3072));
+static_assert(slot_capacity(128, 256, 8, 0, 5120, 2048));
+static_assert(slot_capacity(1024, 1024, 32, 2, 4096, 2048));
+static_assert(!layout::Config{64, 384, 1, 1025, 6, 5120, 2304}.supports_slot_table());
+static_assert(!layout::Config{32, 192, 1, 1024, 6, 5120, 2304}.supports_slot_table());
+static_assert(!layout::Config{64, 384, 1, 128, 6, 5120, 2304, layout::PodUnionSync::kV4}.supports_slot_table());
+static_assert(!layout::Config{64, 384, 1, 128, 6, 5120, 2304, layout::PodUnionSync::kOff, true}.supports_slot_table());
+
+// One Count and one route owner for every expert, including the second wave.
+// Check the boundary where warp 15 must send counts and can no longer own a packet.
+constexpr bool owners_disjoint() {
+    for (uint32_t n = 1; n <= 16; ++n) {
+        const layout::Config c{64, 64 * n, 1, 1024, 8, 7168, 3072};
+        if (!c.supports_slot_table()) return false;
+        const uint32_t other = c.second_packet_warp();
+        if (other == 0 || other >= layout::kDispatchWarps - 1) return false;
+        uint32_t counts[32]{}, routes[32]{};
+        for (uint32_t w = 0; w < layout::kDispatchWarps; ++w) {
+            if (w == 0 || w == other)
+                ++counts[w == other ? n : 0];
+            else if (w == layout::kDispatchWarps - 1)
+                for (uint32_t lane = 0; lane < layout::kDispatchWarpSize; ++lane)
+                    if (lane < 2 * n && lane % n != 0) ++counts[lane];
+            for (uint32_t e = w; e < 2 * n; e += layout::kDispatchWarps) ++routes[e];
+        }
+        for (uint32_t e = 0; e < 2 * n; ++e)
+            if (counts[e] != 1 || routes[e] != 1) return false;
+    }
+    return true;
+}
+static_assert(owners_disjoint());
 
 constexpr layout::SourceSlot largest{layout::source_slot_word<true>(63, 1023, 1024)};
 static_assert(largest.rank() == 63 && largest.ordinal() == 1023 && largest.count() == 1024);

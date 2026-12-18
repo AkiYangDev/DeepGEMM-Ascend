@@ -14,18 +14,10 @@
 
 namespace deep_gemm::mega_moe::comm {
 
-constexpr uint32_t kNumThreadsPerWarp = 32;
+constexpr uint32_t kNumThreadsPerWarp = layout::kDispatchWarpSize;
 
-// Each of 32 AIV0 cores owns two ranks of six routed experts. Keep all
-// other shapes, POD schedules and the native A4 path on their original ABI.
 template <const auto& W, bool LowLatency>
-constexpr bool kUseSlotTable = LowLatency and kNumAICores == 32 and
-    W.config.num_ranks == layout::kPacketRanks and W.config.num_experts == 384 and
-    W.config.num_topk == 6 and W.config.num_shared_experts == 1 and
-    ((W.config.hidden == 4096 and W.config.intermediate_hidden == 2048) or
-     (W.config.hidden == 5120 and W.config.intermediate_hidden == 2304)) and
-    W.config.num_max_tokens_per_rank <= layout::kPacketMaxTokens and
-    W.config.pod_union_sync == layout::PodUnionSync::kOff and not W.config.native_a4;
+constexpr bool kUseSlotTable = LowLatency and W.config.supports_slot_table();
 
 // Start near the average nonempty source size; coprimality makes the row permutation bijective
 __simt_callee__ __aicore__ constexpr uint32_t get_src_m_stride(uint32_t num_tokens, uint32_t num_src_ranks) {
@@ -67,9 +59,16 @@ __aicore__ inline void print_peer_timeout(uint32_t rank_idx, uint32_t aiv_idx, u
                          rank_idx, aiv_idx, peer_idx, prefix, wait_done);
 }
 
+// Progress and Combine reset tuning are independent of Dispatch eligibility.
+// Preserve their original scope, including the progress policy in throughput mode.
+template <const auto& W>
+constexpr bool kTunedSmallBatch = W.config.supports_slot_table() and W.config.hidden == 5120 and
+    W.config.intermediate_hidden == 2304 and W.config.num_experts == 384 and
+    W.config.num_topk == 6 and W.config.num_shared_experts == 1;
+
 // Keep the registered four-shard layout and all completion thresholds unchanged.
 template <const auto& W>
-constexpr bool kSingleProgress = kUseSlotTable<W, true> and W.config.hidden == 5120 and
+constexpr bool kSingleProgress = kTunedSmallBatch<W> and
     W.config.num_max_tokens_per_rank <= layout::BLOCK_M / 2;
 
 template <const auto& kWorkspace>
@@ -176,18 +175,18 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     const uint32_t thread_idx = threadIdx.x;
 
     constexpr bool kSlots = kUseSlotTable<kWorkspace, kLowLatency>;
-    constexpr uint32_t kNumWarps = layout::kNumDispatchThreads / kNumThreadsPerWarp;
-    constexpr bool kFreeReceiver = kSlots and kConfig.hidden == 5120 and kConfig.num_max_tokens_per_rank <= layout::BLOCK_M;
-    // Warp 0 handles receive prefixes. Assign its two outgoing operations to an idle warp.
+    constexpr uint32_t kNumWarps = layout::kDispatchWarps;
+    // Free warp 0 only if there is a spare route warp before the count warp.
     constexpr uint32_t kSpare = 2 * kNumExpertsPerRank;
-    static_assert(not kFreeReceiver or kSpare + 1 < kNumWarps);
+    constexpr bool kFreeReceiver = kSlots and kConfig.num_max_tokens_per_rank <= layout::BLOCK_M and
+                                   kSpare + 1 < kNumWarps;
     const uint32_t phys_warp = thread_idx / kNumThreadsPerWarp;
     const uint32_t warp_idx = kFreeReceiver and (phys_warp == 0 or phys_warp == kSpare) ?
         kSpare - phys_warp : phys_warp;
     const uint32_t lane_idx = thread_idx % kNumThreadsPerWarp;
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
     // In EP64 all AIV0s join route staging. Broadcast the bank at its existing barrier.
-    constexpr bool kReuseEpoch = kSlots and kConfig.hidden == 5120 and kConfig.num_max_tokens_per_rank <= layout::BLOCK_M;
+    constexpr bool kReuseEpoch = kSlots and kConfig.num_max_tokens_per_rank <= layout::BLOCK_M;
     static_assert(not kReuseEpoch or kConfig.num_ranks >= kNumAICores);
     if constexpr (kLowLatency and not kReuseEpoch) {
         if (thread_idx == 0)
@@ -202,7 +201,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         const uint32_t expert_end = (core_idx + 1) * kConfig.num_experts / num_metadata_cores;
         // Local staging frees the old GM route scratch for the inverse slot table.
         // LL requires distinct experts per token. A source can thus contribute at
-        // most one row per token to any expert (12 * 1024 * 4 B = 48 KiB).
+        // most one row per token to any expert.
         constexpr uint32_t kLocalStride = kConfig.num_max_tokens_per_rank;
         constexpr uint32_t kLocalSlots = kSlots ? 2 * kNumExpertsPerRank * kLocalStride : 1;
         alignas(32) __ubuf__ uint32_t ub_routes[kLocalSlots];
@@ -299,12 +298,14 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
 #endif
         const auto send_counts = [&]() __aicore__ __simt_callee__ {
             if constexpr (kSlots) {
-                static_assert(2 * kNumExpertsPerRank < kNumWarps);
-                // Logical warps 0/6 publish [count|ready, q0, ...]. Warp 15 independently
-                // sends the ten standalone counts. Empty sources still send a header.
-                if (warp_idx == 0 or warp_idx == kNumExpertsPerRank) {
-                    const uint32_t dst = 2 * core_idx + static_cast<uint32_t>(warp_idx == kNumExpertsPerRank);
-                    const uint32_t expert = expert_begin + warp_idx;
+                constexpr uint32_t kSecondWarp = kConfig.second_packet_warp();
+                static_assert(kSecondWarp > 0 and kSecondWarp < kNumWarps - 1);
+                static_assert(2 * kNumExpertsPerRank <= kNumThreadsPerWarp);
+                // The packet owner need not be the warp sending that expert's weights.
+                if (warp_idx == 0 or warp_idx == kSecondWarp) {
+                    const uint32_t second = static_cast<uint32_t>(warp_idx == kSecondWarp);
+                    const uint32_t dst = 2 * core_idx + second;
+                    const uint32_t expert = expert_begin + second * kNumExpertsPerRank;
                     const uint32_t count = ub_expert_send_count[expert];
                     const auto indices = route_slots(expert);
                     const auto remote = layout::SymBuffer::map(buffer, dst, ub_offsets);
