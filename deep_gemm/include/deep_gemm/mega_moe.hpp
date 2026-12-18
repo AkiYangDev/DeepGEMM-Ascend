@@ -30,7 +30,7 @@ constexpr bool kPackedCombine = false;
 #endif
 
 template <const auto& W, bool LL>
-constexpr bool kSmallReset = LL and comm::kTunedSmallBatch<W> and
+constexpr bool kSmallReset = comm::kUseSlotTable<W, LL> and
     W.config.num_max_tokens_per_rank <= layout::BLOCK_M and W.combine_geometry.hidden == W.config.hidden and
     W.combine_geometry.topk == W.config.num_topk and W.combine_geometry.tokens == 1024;
 

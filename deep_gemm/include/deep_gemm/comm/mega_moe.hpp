@@ -59,16 +59,9 @@ __aicore__ inline void print_peer_timeout(uint32_t rank_idx, uint32_t aiv_idx, u
                          rank_idx, aiv_idx, peer_idx, prefix, wait_done);
 }
 
-// Progress and Combine reset tuning are independent of Dispatch eligibility.
-// Preserve their original scope, including the progress policy in throughput mode.
-template <const auto& W>
-constexpr bool kTunedSmallBatch = W.config.supports_slot_table() and W.config.hidden == 5120 and
-    W.config.intermediate_hidden == 2304 and W.config.num_experts == 384 and
-    W.config.num_topk == 6 and W.config.num_shared_experts == 1;
-
 // Keep the registered four-shard layout and all completion thresholds unchanged.
 template <const auto& W>
-constexpr bool kSingleProgress = kTunedSmallBatch<W> and
+constexpr bool kSingleProgress = W.config.supports_slot_table() and
     W.config.num_max_tokens_per_rank <= layout::BLOCK_M / 2;
 
 template <const auto& kWorkspace>
