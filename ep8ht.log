@@ -1,0 +1,16 @@
+[W1223 02:18:14.225828680 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+[W1223 02:18:22.001366190 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+[W1223 02:18:22.007089340 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+[W1223 02:18:22.015990470 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+[W1223 02:18:22.018795710 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+[W1223 02:18:22.020263550 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+[W1223 02:18:22.023873100 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+[W1223 02:18:22.035510480 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+[W1223 02:18:22.109831990 socket.cpp:207] [c10d] The hostname of the client socket cannot be retrieved. err=-3
+/usr/local/python3.12.16/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+EP8 rows=1 scales=(None, 0.0, 1.0, 1.5) matched BF16 CPU reference
+EP8 rows=257 scales=(None, 0.0, 1.0, 1.5) matched BF16 CPU reference
+EP8 rows=288 scales=(None, 0.0, 1.0, 1.5) matched BF16 CPU reference
+EP8 rows=512 scales=(None, 0.0, 1.0, 1.5) matched BF16 CPU reference
+EP8 rows=2048 scales=(None, 0.0, 1.0, 1.5) matched BF16 CPU reference
