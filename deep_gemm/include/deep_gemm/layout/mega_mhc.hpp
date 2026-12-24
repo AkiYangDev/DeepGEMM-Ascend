@@ -17,7 +17,14 @@ constexpr uint32_t BLOCK_K = 512;
 constexpr uint32_t MAD_K = 64;
 constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
 constexpr uint32_t BLOCK_H = BLOCK_K / kNumRoutes;
-constexpr uint32_t kNumKSplits = 8;
+// The host and JIT specialize the same two split-K layouts. Keep this local
+// to MegaMHC: kNumAICores in the common header is the maximum replica count.
+constexpr uint32_t splits_for_cores(uint32_t cores) { return cores == 28 ? 4u : 8u; }
+#ifdef DG_MHC_CORES
+constexpr uint32_t kNumAICores = DG_MHC_CORES;
+#endif
+static_assert(kNumAICores == 28 or kNumAICores == 32);
+constexpr uint32_t kNumKSplits = splits_for_cores(kNumAICores);
 
 // Split-K partitions
 static_assert(kNumKSplits > 0 && kNumAICores >= kNumKSplits && kNumAICores % kNumKSplits == 0);
@@ -93,12 +100,17 @@ struct WorkspaceBuffer {
 };
 
 constexpr uint32_t kWorkspaceBlockM = 64;
+// On 28 cores consecutive HC stores from one AIV are 7 * BLOCK_M rows apart (112
+// or 224). Interleave splits every 16 rows so both strides are affine.
+// Prenorm tiles can span 32 rows and keep the original 64-row layout.
+constexpr uint32_t kHCBlockM = kNumKSplits == 4 ? 16 : kWorkspaceBlockM;
+static_assert(kWorkspaceBlockM % kHCBlockM == 0);
 
 // Prenorm/HC workspace M order is [M block, K split, row within block]
-template <uint32_t kNumKSplits, uint32_t BLOCK_M = 1>
+template <uint32_t kNumKSplits, uint32_t BLOCK_M = 1, uint32_t Rows = kWorkspaceBlockM>
 constexpr __aicore__ uint64_t get_workspace_m_idx(uint32_t m_idx, uint32_t k_split_idx = 0) {
-    static_assert(BLOCK_M > 0 && kWorkspaceBlockM % BLOCK_M == 0);
-    return (uint64_t(m_idx / kWorkspaceBlockM) * kNumKSplits + k_split_idx) * kWorkspaceBlockM + m_idx % kWorkspaceBlockM;
+    static_assert(BLOCK_M > 0 && Rows % BLOCK_M == 0);
+    return (uint64_t(m_idx / Rows) * kNumKSplits + k_split_idx) * Rows + m_idx % Rows;
 }
 
 template <uint32_t SHAPE_N>
@@ -107,16 +119,16 @@ constexpr __aicore__ uint32_t get_prenorm_split_stride_bytes() {
 }
 
 constexpr __aicore__ uint32_t get_sqr_sum_split_stride_bytes() {
-    return kWorkspaceBlockM * sizeof(float);
+    return kHCBlockM * sizeof(float);
 }
 
 template <uint32_t kNumKSplits, uint32_t M_STRIDE>
 constexpr __aicore__ uint32_t get_sqr_sum_m_stride_bytes() {
-    static_assert(M_STRIDE % kWorkspaceBlockM == 0);
+    static_assert(M_STRIDE % kHCBlockM == 0);
     return M_STRIDE * kNumKSplits * sizeof(float);
 }
 
-// Prenorm [ceil(M/64), splits, 64, N], then HC [ceil(M/64), splits, 64]
+// Prenorm [ceil(M/64), splits, 64, N], then HC [round_up(M,64)/kHCBlockM, splits, kHCBlockM]
 // RMS reserves the same capacity as HC, packed into smaller M groups by the kernel
 template <uint32_t SHAPE_N, uint32_t kNumKSplits>
 struct MegaHCWorkspaceLayout {

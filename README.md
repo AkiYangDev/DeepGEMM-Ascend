@@ -1,6 +1,26 @@
-# DeepGEMM Ascend
+# DeepGEMM Ascend Full
 
-**本分支的 POD wheel：** `setup.py` 构建 `deep_gemm_pod`，只包含 MegaMHC、MegaMoE 及其运行必需的源码和依赖，保留运行时 JIT。构建和模型接入方法见 [POD 使用指南](docs/megamoe-pod-inference.md)。下文介绍的完整算子源码仍在仓库中，其他算子不随此 wheel 发布。
+本仓以 [DeepGEMM-Ascend-public PR #65](https://github.com/baimangmang3/DeepGEMM-Ascend-public/tree/a86a44ca72e266bc5b4ad2605da2b48f22d038b8) 为基础，沿用 [sgl-kernel-npu PR #1283 的完整构建脚本](https://github.com/sgl-project/sgl-kernel-npu/blob/19614cb2e01f0eed4bb78f1ead7aa442c267e07d/.github/scripts/build_deepgemm.py)。MegaMHC、V4.1 QKV LoRA、WV/O 投影按运行时的 Cube 核数选择 28 或 32 核调度。保留 FP4、FP8、双量化输出和 MegaMoE 的 shared_routed_post_scale 参数。
+
+## 完整版构建
+
+在 Linux AArch64、Ascend 950、CANN 9.3.0.P250、CPython 3.12、PyTorch 2.13、torch_npu 2.13 和 GCC 13 环境中运行。构建时请使用干净的检出目录，版本号会记录源码提交、Torch 版本和 full 标识。
+
+~~~bash
+git clone https://github.com/vstone-w/DeepGEMM-Ascend-full.git
+cd DeepGEMM-Ascend-full
+git submodule update --init third-party/deep-jit third-party/magic_enum
+source /usr/local/Ascend/cann/set_env.sh
+export CC=gcc-13 CXX=g++-13
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 scripts/sglang_full/build_deepgemm.py . dist
+TORCH_DEVICE_BACKEND_AUTOLOAD=1 python3 scripts/sglang_full/verify_deepgemm.py . dist/sgl_deepgemm_ascend-*.whl
+~~~
+
+完整版的发行包名为 sgl-deepgemm-ascend，Python 导入名为 deep_gemm。同一环境仅安装一个提供这个导入名的发行包。请使用单独的虚拟环境验证，避免与旧 deep-gemm 文件互相覆盖。
+
+## 上游说明
+
+默认 setup.py 保留上游打包方式，生成仅供 MegaMHC、MegaMoE 使用的 deep_gemm_pod 包。详见 [POD 使用指南](docs/megamoe-pod-inference.md)。构建完整包请使用上面的脚本。
 
 DeepGEMM Ascend is a port of DeepGEMM to the HUAWEI Ascend platform. It is fully API-compatible with DeepGEMM and supports BF16, FP8, FP4 GEMM, MQA logits, and MegaMoE. On Ascend platforms, users can simply install the package and use the same APIs and development workflow as DeepGEMM on other supported platforms.
 

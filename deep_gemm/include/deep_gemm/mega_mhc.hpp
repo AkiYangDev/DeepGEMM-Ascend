@@ -757,7 +757,7 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
             if (num_sqr_sum_m_blocks > 0) {
                 asc_unlock(PIPE_V, kUBSqrSumBufOffset);
                 asc_lock(PIPE_MTE3, kUBSqrSumBufOffset);
-                const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, SUB_BLOCK_M>(sub_m_idx, k_split_idx);
+                const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, SUB_BLOCK_M, kHCBlockM>(sub_m_idx, k_split_idx);
                 asc_copy_ub2gm_align(gm_sqr_sum.index(workspace_m_idx, 0).ptr(), ub_hc_sqr_sum.ptr(), num_sqr_sum_m_blocks,
                                      SUB_BLOCK_M * sizeof(float), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
                                      kSqrSumGMStride, ub_hc_sqr_sum.size_per_stage());

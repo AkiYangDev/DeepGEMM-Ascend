@@ -18,6 +18,14 @@ struct QKVLoRAArgs {
 } // namespace deep_gemm::experimental
 
 #ifdef DG_DEVICE_CODE
+
+// Specialize both AIC and AIV schedules in the same translation unit and JIT cache key.
+#ifdef DG_V41F_QKV_CORES
+constexpr uint32_t kQkvCores = DG_V41F_QKV_CORES;
+#else
+constexpr uint32_t kQkvCores = kNumAICores;
+#endif
+static_assert(kQkvCores == 28 or kQkvCores == 32);
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/epilogue/operators.hpp>
 #include <deep_gemm/scheduler.hpp>
@@ -400,9 +408,9 @@ __aicore__ inline void stage_qkv_weight(__gm__ float8_e4m3_t* weights, uint32_t 
     // Split the weight tile into two equal row halves across the subblocks
     const uint32_t core_idx = block_idx, subblock_idx = asc_get_sub_block_id();
     uint32_t m_block_idx = 0, n_block_idx = 0;
-    Scheduler<GemmType::Normal, BLOCK_M, BLOCK_N, kNumAICores> scheduler(core_idx, shape_m, SHAPE_N);
+    Scheduler<GemmType::Normal, BLOCK_M, BLOCK_N, kQkvCores> scheduler(core_idx, shape_m, SHAPE_N);
     const uint32_t num_tasks = kSingleMBlock ? uint32_t(scheduler.get_next_block(m_block_idx, n_block_idx)) :
-                              ceil_div(scheduler.num_blocks > core_idx ? scheduler.num_blocks - core_idx : 0, kNumAICores);
+                              ceil_div(scheduler.num_blocks > core_idx ? scheduler.num_blocks - core_idx : 0, kQkvCores);
     const uint32_t num_blocks = num_tasks * kNumKBlocks;
     uint32_t n_idx = n_block_idx * BLOCK_N + subblock_idx * kHalfN;
     notify<PIPE_MTE3, PIPE_V, kNumNZStages>(kNZEmpty);
@@ -508,8 +516,12 @@ __aicore__ inline void stage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t sh
     constexpr uint32_t BLOCK_K = Layout::BLOCK_K, FRAC_K = Layout::FRAC_K;
     constexpr uint32_t kHalfN = Layout::kHalfN, kNumKBlocks = kQLoraDim / BLOCK_K;
     constexpr uint32_t kNumRawStages = Layout::kNumRawStages, kNumNZStages = Layout::kNumNZStages;
-    constexpr uint32_t kNumNWaves = ceil_div(SHAPE_N, kNumAICores * BLOCK_N);
-    constexpr uint32_t kTailHalfN = SHAPE_N % (kNumAICores * BLOCK_N) / (2 * kNumAICores);
+    // On 28 cores a fractional wave would truncate columns. Assign whole tiles cyclically.
+    static_assert(kQkvCores != 28 or (SHAPE_N % BLOCK_N == 0 and SHAPE_N / BLOCK_N >= kQkvCores));
+    const uint32_t kNumNWaves = kQkvCores == 28
+        ? ceil_div(SHAPE_N / BLOCK_N - static_cast<uint32_t>(block_idx), kQkvCores)
+        : ceil_div(SHAPE_N, kQkvCores * BLOCK_N);
+    constexpr uint32_t kTailHalfN = kQkvCores == 28 ? 0u : SHAPE_N % (kQkvCores * BLOCK_N) / (2 * kQkvCores);
     constexpr bool kHasTailWave = kTailHalfN != 0;
     static_assert(not kHasTailWave or kSingleMBlock);
     constexpr auto ub_raw = Layout::kRaw, ub_nz = Layout::kNZ;
@@ -523,7 +535,7 @@ __aicore__ inline void stage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t sh
     const auto load = [&](uint32_t step_idx) __aicore__ {
         const uint32_t raw_stage_idx = step_idx % kNumRawStages, half_n = get_half_n(step_idx);
         const uint32_t wave_idx = kSingleMBlock ? step_idx / kNumKBlocks : step_idx / kNumKBlocks % kNumNWaves;
-        const uint32_t n_idx = wave_idx * kNumAICores * BLOCK_N + (2 * core_idx + subblock_idx) * half_n;
+        const uint32_t n_idx = wave_idx * kQkvCores * BLOCK_N + (2 * core_idx + subblock_idx) * half_n;
         copy_gm_to_ub(ub_raw[raw_stage_idx], reinterpret_cast<__gm__ uint8_t*>(weights) + n_idx * kQLoraDim + step_idx % kNumKBlocks * BLOCK_K,
                       half_n, BLOCK_K, kQLoraDim, BLOCK_K, kL2CtrlB);
         notify<PIPE_MTE2, PIPE_V>(kRawFull, raw_stage_idx);
@@ -615,7 +627,7 @@ __aicore__ __forceinline__ void qkv_projection(
         set_intra_blocks<PIPE_MTE1, kNumL1Stages, kWeightFreeEventBase>(0);
         set_intra_blocks<PIPE_MTE1, kNumL1Stages, kWeightFreeEventBase>(1);
 
-        Scheduler<GemmType::Normal, BLOCK_M, BLOCK_N, kNumAICores> scheduler(core_idx, shape_m, SHAPE_N);
+        Scheduler<GemmType::Normal, BLOCK_M, BLOCK_N, kQkvCores> scheduler(core_idx, shape_m, SHAPE_N);
         uint32_t m_block_idx, n_block_idx, sf_stage_idx = 0, l0_stage_idx = 0;
 
         for (bool has_task = scheduler.get_next_block(m_block_idx, n_block_idx); has_task;
@@ -709,8 +721,8 @@ __aicore__ __forceinline__ void q_projection(
     const gm_ptr<float8_e4m3_t, Major::K> gm_a(shape_m, reinterpret_cast<uintptr_t>(qa));
     const gm_ptr<float8_e4m3_t, Major::K> gm_b(kQLoraDim, reinterpret_cast<uintptr_t>(wb));
     const gm_ptr<bfloat16_t, Major::K> gm_d(SHAPE_N, reinterpret_cast<uintptr_t>(q));
-    constexpr uint32_t BLOCK_N = BLOCK_M <= 128 ? 512 : (SHAPE_N == 32768 or kSingleMBlock ? 256 : 192);
-    constexpr uint32_t kTailN = SHAPE_N % (kNumAICores * BLOCK_N) / kNumAICores;
+    constexpr uint32_t BLOCK_N = BLOCK_M <= 128 ? 512 : (kQkvCores == 28 or SHAPE_N == 32768 or kSingleMBlock ? 256 : 192);
+    constexpr uint32_t kTailN = kQkvCores == 28 ? 0u : SHAPE_N % (kQkvCores * BLOCK_N) / kQkvCores;
     constexpr bool kHasTailWave = kTailN != 0;
     constexpr uint32_t BLOCK_K = 256, SHAPE_K = kQLoraDim, MAD_K = BLOCK_K / 2, kNumKBlocks = SHAPE_K / BLOCK_K;
     constexpr uint32_t MAD_M = BLOCK_N == 192 ? BLOCK_M / 2 : BLOCK_M;
@@ -773,8 +785,9 @@ __aicore__ __forceinline__ void q_projection(
 
         for (uint32_t m_idx = 0; m_idx < (kSingleMBlock ? BLOCK_M : shape_m); m_idx += BLOCK_M) {
             const uint32_t actual_m = kSingleMBlock ? shape_m : min(shape_m - m_idx, BLOCK_M), m_sf_stage_idx = m_idx / BLOCK_M % kNumSFAStages;
-            for (uint32_t n_base = 0; n_base < SHAPE_N; n_base += kNumAICores * BLOCK_N, sf_stage_idx = (sf_stage_idx + 1) % kNumL1SFStages) {
-                const uint32_t tile_n = kHasTailWave and n_base + kNumAICores * BLOCK_N > SHAPE_N ? kTailN : BLOCK_N;
+            for (uint32_t n_base = 0; n_base + (kQkvCores == 28 ? core_idx * BLOCK_N : 0) < SHAPE_N;
+                 n_base += kQkvCores * BLOCK_N, sf_stage_idx = (sf_stage_idx + 1) % kNumL1SFStages) {
+                const uint32_t tile_n = kHasTailWave and n_base + kQkvCores * BLOCK_N > SHAPE_N ? kTailN : BLOCK_N;
                 const uint32_t n_idx = n_base + core_idx * tile_n;
                 const bool first_n = n_base == 0;
 
@@ -890,7 +903,7 @@ __aicore__ __forceinline__ void q_projection(
             };
 
             // Preload normalization weights, RoPE tables and first Q weight block before QKV arrives
-            const uint32_t num_rows_per_core = ceil_div(kSingleMBlock ? shape_m : BLOCK_M, kNumAICores);
+            const uint32_t num_rows_per_core = ceil_div(kSingleMBlock ? shape_m : BLOCK_M, kQkvCores);
             const uint32_t first_row = core_idx * num_rows_per_core;
             if (first_row < shape_m) {
                 asc_copy_gm2ub_align(Layout::kNormWeight.ptr(), kIsQ ? qw : kw, kLatentDim * sizeof(bfloat16_t));
@@ -906,7 +919,7 @@ __aicore__ __forceinline__ void q_projection(
                 prefetch_q_weight<BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
             }
 
-            for (uint32_t row_base = first_row; row_base < shape_m; row_base += kNumAICores * num_rows_per_core) {
+            for (uint32_t row_base = first_row; row_base < shape_m; row_base += kQkvCores * num_rows_per_core) {
                 const uint32_t num_rows = min(num_rows_per_core, shape_m - row_base);
                 if (not kSingleMBlock and row_base > first_row)
                     load_rope(row_base, num_rows);
@@ -977,7 +990,9 @@ __global__ __mix__(1, 2) void v41f_qkv_lora_kernel(QKVLoRAArgs) {
                  num_slots, cache_block_size, cache_page_stride_bytes] = get_replicated_args<QKVLoRAArgs>();
 
     // Run QKV down projection and publish intermediate activations
-    qkv_projection<BLOCK_M, kSingleMBlock>(x, wa, x_sf, wa_sf, qkv, shape_m, x_sf_stride);
+    // Two M slices of 16 tiles each require a second task on four cores at 28 AICs.
+    constexpr bool kSingleQkvTask = kSingleMBlock and (kQkvCores == 32 or BLOCK_M <= 128);
+    qkv_projection<BLOCK_M, kSingleQkvTask>(x, wa, x_sf, wa_sf, qkv, shape_m, x_sf_stride);
 
     // Normalize Q/KV, update the cache and run Q up projection
     q_projection<SHAPE_N, BLOCK_M, kSingleMBlock>(
