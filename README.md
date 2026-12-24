@@ -1,6 +1,56 @@
 # DeepGEMM Ascend
 
-默认构建 [POD wheel](docs/megamoe-pod-inference.md)，通过 `deep_gemm_pod` 提供 MegaMHC 和 MegaMoE。需要使用本仓库的其他算子时，可用 `DG_BUILD_FULL=1` [构建完整的 `deep_gemm` wheel](#installation)。
+## SGLang · Ascend 950 集成分支
+
+**使用 `sglang/ascend950` 即可同时获得 28 核 EP8 支持、可选的路由后置加权和完整 wheel 构建入口。** 两条 PR 都已包含在[集成提交 `05fbb22`](https://github.com/AkiYangDev/DeepGEMM-Ascend/commit/05fbb22262a4acdbb4a0bc064cd4a9856b5c624e) 中，无需手工合并。
+
+| 来源 | 固定提交 | 内容 |
+| --- | --- | --- |
+| baimangmang3/DeepGEMM-Ascend-public · `develop/main` | [`5b92e1354ea343784a65ec564bdd7ff173cd4ca8`](https://github.com/baimangmang3/DeepGEMM-Ascend-public/tree/5b92e1354ea343784a65ec564bdd7ff173cd4ca8) | 两条 PR 的共同基线 |
+| [MegaMoE #65](https://github.com/baimangmang3/DeepGEMM-Ascend-public/pull/65) | [`a86a44ca72e266bc5b4ad2605da2b48f22d038b8`](https://github.com/baimangmang3/DeepGEMM-Ascend-public/commit/a86a44ca72e266bc5b4ad2605da2b48f22d038b8) | 28 核单机 EP8 低延迟 MTE 默认最多用 20 核，支持 `shared_routed_post_scale` |
+| [构建 #66](https://github.com/baimangmang3/DeepGEMM-Ascend-public/pull/66) | [`54fe59690c28310e923c08f6d3e3177657b8af29`](https://github.com/baimangmang3/DeepGEMM-Ascend-public/commit/54fe59690c28310e923c08f6d3e3177657b8af29) | 设置 `DG_BUILD_FULL=1` 构建完整的 `deep_gemm`。默认仍出 [`deep_gemm_pod`](docs/megamoe-pod-inference.md) |
+
+**已验证的范围**　在 Linux aarch64、CANN 9.3.0.P250、Python 3.12、PyTorch 2.13.0+cpu 和 torch-npu 2.13.0.post1+dev20261216 下，两个 wheel 均编译、安装成功。完整包含 49 个 JIT 头文件，POD 包含 22 个。两种导入顺序都通过，两个包的 Python 和原生绑定都提供 `shared_routed_post_scale` 和 `num_ai_cores`。本轮没有执行 NPU 计算。
+
+<details>
+<summary>构建并检查完整 wheel</summary>
+
+在已加载 CANN、安装匹配的 PyTorch 和 torch-npu 且满足下方编译依赖的 Linux 环境执行。使用独立安装目录检查导入，避免从当前源码树加载模块。
+
+```bash
+set -eo pipefail
+git clone --branch sglang/ascend950 --single-branch https://github.com/AkiYangDev/DeepGEMM-Ascend.git
+cd DeepGEMM-Ascend
+git checkout --detach 05fbb22262a4acdbb4a0bc064cd4a9856b5c624e
+git submodule update --init third-party/deep-jit third-party/magic_enum
+python3 -m pip install tree-sitter==0.25.2 tree-sitter-cpp==0.23.4 tilelang==0.1.15
+DG_BUILD_FULL=1 python3 setup.py bdist_wheel
+check_dir=$(mktemp -d)
+python3 -m pip install --no-deps --target "$check_dir" dist/deep_gemm-*.whl
+(
+  cd "$check_dir"
+  python3 - <<'PY'
+import inspect
+from pathlib import Path
+import deep_gemm as dg
+
+assert Path(dg.__file__).parent == Path.cwd() / "deep_gemm"
+for name in ("shared_routed_post_scale", "num_ai_cores"):
+    assert name in inspect.signature(dg.fp8_fp4_mega_moe).parameters
+    assert name in dg._C.fp8_fp4_mega_moe.__doc__
+assert callable(dg.bf16_mega_gate) and callable(dg.experimental.v41f_qkv_lora)
+print("DeepGEMM import OK", dg.__file__)
+PY
+)
+```
+
+完整包在 `dist/` 下，供直接 `import deep_gemm` 的调用方使用。[sgl-kernel-npu #1283](https://github.com/sgl-project/sgl-kernel-npu/pull/1283) 通过独立脚本打包同一份 #65 算子源码。两种完整包共用导入名，单个环境只装其中一种。FlashMLA、DeepSelect 和 TileKernels 需单独安装。
+
+</details>
+
+本仓库的 `main` 保留给 DeepSeek 官方上游。更新集成分支时先对照 baimangmang3 的基线，跳过已合入的改动，再验证完整包和 POD 包。镜像构建请固定已验证的集成提交。
+
+## Upstream overview
 
 DeepGEMM Ascend is a port of DeepGEMM to the HUAWEI Ascend platform. It is fully API-compatible with DeepGEMM and supports BF16, FP8, FP4 GEMM, MQA logits, and MegaMoE. On Ascend platforms, users can simply install the package and use the same APIs and development workflow as DeepGEMM on other supported platforms.
 
