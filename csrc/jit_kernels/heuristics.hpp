@@ -49,7 +49,7 @@ struct HWDesc {
 
 };
 
-static constexpr HWDesc get_hw_desc() {
+static inline HWDesc get_hw_desc() {
     // Ascend 950: effective chip rates and CANN's per-core UB -> L1 rate.
     return {
         .gm_bw_gbps=3500, .l2_bw_gbps=4500,
@@ -64,7 +64,7 @@ static constexpr HWDesc get_hw_desc() {
         .ub_bank_bytes=32,
         .l1_bank_bytes=32,
         .num_pipe_events=kNumPipeEvents, .num_intra_block_events=16,
-        .num_ai_cores=32,
+        .num_ai_cores=runtime->get_num_sms(),
         .l2_size_bytes=128 * 1024 * 1024,
         .l2_sector_bytes=kL2SectorBytes, .sf_elements_per_pair=64, .fractal_row_bytes=32,
     };

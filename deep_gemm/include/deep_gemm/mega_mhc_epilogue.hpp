@@ -440,12 +440,13 @@ public:
         const uint32_t actual_m = min(shape_m - m_idx, BLOCK_M);
         asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(kMixInputFlagOffset + stage_idx));
         const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, BLOCK_M>(m_idx);
+        const uint64_t hc_m_idx = get_workspace_m_idx<kNumKSplits, BLOCK_M, kHCBlockM>(m_idx);
         // Keep the per-split UB stride fixed for partial M blocks
         // One descriptor traverses every GEMM split; the other traverses HC statistics
         asc_copy_gm2ub_align(ub_prenorm[stage_idx].ptr(), gm_prenorm.index(workspace_m_idx, 0).ptr(), kNumKSplits,
                              actual_m * SHAPE_N * sizeof(float), 0, 0, false, asc_load_l2_cache_mode::NOTALLOC_KEEP, get_prenorm_split_stride_bytes<SHAPE_N>(),
                              ub_prenorm.shape_n * sizeof(float));
-        asc_copy_gm2ub_align(ub_hc_sqr_sum[stage_idx].ptr(), gm_hc_sqr_sum.index(workspace_m_idx, 0).ptr(), kNumKSplits, actual_m * sizeof(float),
+        asc_copy_gm2ub_align(ub_hc_sqr_sum[stage_idx].ptr(), gm_hc_sqr_sum.index(hc_m_idx, 0).ptr(), kNumKSplits, actual_m * sizeof(float),
                              0, 0, false, asc_load_l2_cache_mode::NOTALLOC_KEEP, get_sqr_sum_split_stride_bytes(), ub_hc_sqr_sum.shape_n * sizeof(float));
         asc_sync_notify(PIPE_MTE2, PIPE_V, static_cast<event_t>(kMixInputFlagOffset + stage_idx));
     }
