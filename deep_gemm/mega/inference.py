@@ -22,6 +22,19 @@ def _urma_rank_hosts(hosts):
     return [ids[host] for host in hosts]
 
 
+def _combine_rank_hosts(peers):
+    """Choose one transport for the entire group before opening channels."""
+    hosts, cores, layers = zip(*peers)
+    if len(set(cores)) != 1:
+        raise ValueError('MegaMoE requires the same AI core count on every rank')
+    rank_hosts = _urma_rank_hosts(hosts)
+    if len(peers) == 8 and (cores[0] == 28 or min(layers) == 1):
+        if rank_hosts != []:
+            raise ValueError('EP8 MTE requires a single host')
+        return None
+    return rank_hosts if cores[0] == 32 else None
+
+
 class SymmBuffer:
     """Shared storage for MegaMoE UBMEM pull/push.
 
@@ -38,7 +51,7 @@ class SymmBuffer:
     Registered allocations stay in the pool until process exit; destroy() does not free HBM.
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
-    LL Combine uses MTE on 28-core EP8 and URMA V0 on 32-core devices.
+    Single-layer 32-core EP8 uses MTE in automatic mode. Explicit LL requires URMA on 32 cores.
     Views share the root handle and its channels.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
@@ -99,14 +112,10 @@ class SymmBuffer:
                 # Agree on the transport before any rank starts channel setup.
                 host = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
                 peers = [None] * group.size()
-                cores = self.handle._device_cores
-                dist.all_gather_object(peers, (host, cores), group=group)
-                if any(count != cores for _, count in peers):
-                    raise ValueError('MegaMoE requires the same AI core count on every rank')
-                rank_hosts = _urma_rank_hosts([name for name, _ in peers])
-                if cores == 28 and group.size() == 8 and rank_hosts != []:
-                    raise ValueError('28-core EP8 MTE requires a single host')
-                if cores == 32 and rank_hosts is not None:
+                local = (host, self.handle._device_cores, self.handle._num_network_layers)
+                dist.all_gather_object(peers, local, group=group)
+                rank_hosts = _combine_rank_hosts(peers)
+                if rank_hosts is not None:
                     self._combine_urma_rows = self.handle._prepare_combine_urma(rank_hosts)
             torch.npu.synchronize()
             dist.barrier(group)
@@ -256,7 +265,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     to record a pipeline trace. Keep it alive until stream completion.
     On a 28-core device EP8 uses MTE with 20 cores for LL and 28 otherwise.
     All ranks must use the same positive even num_ai_cores for MTE.
-    On 32-core devices LL uses URMA V0 on EP8/16/32/64 and requires 32 cores.
+    On 32-core devices LL requires URMA V0. Leave low_latency unset for single-layer EP8 MTE.
     Non-LL uses MTE. Other group sizes support non-LL only.
     `before_launch` runs after JIT compilation and immediately before the fused
     launch, allowing a caller to enqueue clock alignment on the current stream.

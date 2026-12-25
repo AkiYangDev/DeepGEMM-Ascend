@@ -311,6 +311,9 @@ static void register_apis(py::module_& m) {
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("_device_cores", &SymmBuffer::device_cores)
+        .def_property_readonly("_num_network_layers", [](const SymmBuffer& handle) {
+            return handle.allocation->num_network_layers;
+        })
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def("_prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{})

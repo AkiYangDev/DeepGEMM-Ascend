@@ -16,9 +16,22 @@ class FlashCombinePolicyTests(unittest.TestCase):
     def test_rank_topology(self):
         path = TEST_DIR.parent / 'deep_gemm/mega/inference.py'
         tree = ast.parse(path.read_text(encoding='utf-8'))
-        helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_urma_rank_hosts')
+        helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+                   and n.name in ('_urma_rank_hosts', '_combine_rank_hosts')]
         scope = dict(Counter=Counter)
-        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), 'exec'), scope)
+        exec(compile(ast.Module(body=helpers, type_ignores=[]), str(path), 'exec'), scope)
+        choose = scope['_combine_rank_hosts']
+        local = [('host', 32, 2)] * 8
+        self.assertEqual(choose(local), [])
+        self.assertIsNone(choose([('host', 32, 1)] * 8))
+        self.assertIsNone(choose(local[:7] + [('host', 32, 1)]))
+        self.assertIsNone(choose([('host', 28, 2)] * 8))
+        self.assertEqual(choose(local + [('other', 32, 2)] * 8), [0] * 8 + [1] * 8)
+        with self.assertRaisesRegex(ValueError, 'single host'):
+            choose(local[:4] + [('other', 32, 1)] * 4)
+        with self.assertRaisesRegex(ValueError, 'core count'):
+            choose(local[:7] + [('host', 28, 2)])
+
         rank_hosts = scope['_urma_rank_hosts']
         self.assertEqual(rank_hosts(['local'] * 8), [])
         self.assertEqual(rank_hosts([42, 17] * 8), [0, 1] * 8)

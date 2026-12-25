@@ -34,6 +34,7 @@ public:
     void* buffer = nullptr;
     std::vector<uint64_t> peer_ptrs;
     std::unique_ptr<UrmaChannels> urma;
+    uint32_t num_network_layers = 0;
 
 private:
     std::string group_name;
@@ -130,12 +131,14 @@ private:
             return;
 
         uint32_t* layers = nullptr;
-        uint32_t num_layers = 0;
-        DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
-        // Some single-node EP8 systems expose UBMEM only on layer 0.
+        DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_network_layers));
+        // A single-layer EP8 graph exposes UBMEM on layer 0 and has no URMA layer.
         const auto override_layer = std::getenv("DG_EP8_NETWORK_LAYER_INDEX");
-        const uint32_t index = num_ranks == 8 && override_layer && std::string(override_layer) == "0" ? 0 : 1;
-        DJ_HOST_ASSERT(index < num_layers, "UBMEM layer index {} out of range for {} layers", index, num_layers);
+        const bool use_first = num_ranks == 8 && (num_network_layers == 1 ||
+            (override_layer && std::string(override_layer) == "0"));
+        const uint32_t index = use_first ? 0 : 1;
+        DJ_HOST_ASSERT(index < num_network_layers, "UBMEM layer index {} out of range for {} layers",
+                       index, num_network_layers);
         const uint32_t layer = layers[index];
 
         std::vector<HcclChannelDesc> descriptors;
