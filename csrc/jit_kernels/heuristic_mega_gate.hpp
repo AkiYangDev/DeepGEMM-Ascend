@@ -57,6 +57,15 @@ static bool use_bf16_router() {
     return enabled;
 }
 
+// Reproduce the K reduction measured against aclnnMatmul on 32-core 950DT
+// (CANN 9.3.0.P250). Other geometries use a single, full-width projection.
+static uint32_t bf16_router_splits(const GemmDesc& d, uint32_t k, uint32_t num_fixed_rows) {
+    if (num_fixed_rows || d.num_cores != 32 || d.n != 384 || k != 5120) return 1;
+    if (d.m == 128) return k / 512;
+    if (d.m == 512) return k / 640;
+    return 1;
+}
+
 static std::pair<GemmConfig, uint32_t> get_mega_gate_config(uint32_t m, uint32_t n, uint32_t k, uint32_t num_topk,
                                                             uint32_t num_shared_experts, bool simple_routing, uint32_t num_fixed_rows) {
     GemmDesc d{};
@@ -80,13 +89,15 @@ static std::pair<GemmConfig, uint32_t> get_mega_gate_config(uint32_t m, uint32_t
     double best_cost = std::numeric_limits<double>::infinity();
     // Keep split K aligned to the base K block and at least four base blocks long.
     uint32_t max_splits = 1;
-    // Adding split-K partials can cross a BF16 rounding boundary before TopK.
-    while (not use_bf16_router() and 2 * max_splits <= d.num_cores and k % (2 * max_splits * min_block_k) == 0 and
+    while (2 * max_splits <= d.num_cores and k % (2 * max_splits * min_block_k) == 0 and
            k / (2 * max_splits) >= 4 * min_block_k)
         max_splits *= 2;
     // A batch-independent partition preserves the order of floating-point accumulation.
     if (num_fixed_rows) max_splits = std::min(max_splits, 4u);
-    for (uint32_t num_k_splits = num_fixed_rows ? max_splits : 1; num_k_splits <= max_splits; num_k_splits *= 2) {
+    // Adding partials in a different order can cross a BF16 rounding boundary.
+    if (use_bf16_router()) max_splits = bf16_router_splits(d, k, num_fixed_rows);
+    const uint32_t min_splits = (num_fixed_rows || use_bf16_router()) ? max_splits : 1;
+    for (uint32_t num_k_splits = min_splits; num_k_splits <= max_splits; num_k_splits *= 2) {
         d.k = k / num_k_splits;
         d.num_groups = num_k_splits;
         d.outer_stride_d = n * num_k_splits;
