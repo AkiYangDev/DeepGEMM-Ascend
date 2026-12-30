@@ -8,7 +8,7 @@ namespace deep_gemm {
 
 // CANN 9.3.0.P250 MatMulV3 on the 28-core Flash router. Changing the
 // reduction order can move a logit across a BF16 rounding boundary.
-// Reproduce these inclusive row limits with tests/check_mega_gate_cann.py.
+// Reproduce these inclusive row limits with print_split_plan (limit = 8192).
 static uint32_t cann_gate_splits(uint32_t m, uint32_t n, uint32_t k, uint32_t cores) {
     static const bool enabled = deep_jit::get_env<bool>("DG_MEGA_GATE_CANN_COMPAT");
     if (not enabled or cores != 28 or n != 384 or k != 5120) return 0;
@@ -16,7 +16,7 @@ static uint32_t cann_gate_splits(uint32_t m, uint32_t n, uint32_t k, uint32_t co
     constexpr std::pair<uint32_t, uint32_t> plan[]{
         {16, 1}, {31, 14}, {32, 8}, {46, 14}, {48, 8}, {62, 14}, {64, 8}, {66, 14},
         {240, 8}, {249, 7}, {256, 8}, {512, 7}, {624, 4}, {640, 3}, {672, 4},
-        {704, 3}, {720, 4}, {896, 3}, {1792, 2}, {2048, 1},
+        {704, 3}, {720, 4}, {896, 3}, {1792, 2}, {8192, 1},
     };
     for (const auto& [rows, splits] : plan)
         if (m <= rows) return splits;
