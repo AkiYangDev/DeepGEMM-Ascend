@@ -132,10 +132,10 @@ private:
 
         uint32_t* layers = nullptr;
         DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_network_layers));
-        // A single-layer EP8 graph exposes UBMEM on layer 0 and has no URMA layer.
+        // Single-layer HCCL groups expose UBMEM on layer 0, including subgroups.
         const auto override_layer = std::getenv("DG_EP8_NETWORK_LAYER_INDEX");
-        const bool use_first = num_ranks == 8 && (num_network_layers == 1 ||
-            (override_layer && std::string(override_layer) == "0"));
+        const bool use_first = num_network_layers == 1 ||
+            (num_ranks == 8 && override_layer && std::string(override_layer) == "0");
         const uint32_t index = use_first ? 0 : 1;
         DJ_HOST_ASSERT(index < num_network_layers, "UBMEM layer index {} out of range for {} layers",
                        index, num_network_layers);
