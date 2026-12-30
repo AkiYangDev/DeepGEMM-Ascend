@@ -7,6 +7,20 @@
 
 namespace deep_gemm::mega_gate {
 
+__simd_callee__ inline void normalize_weights(vector_float& weights, vector_float denominator, vector_bool top_mask) {
+#if DG_MEGA_GATE_CANN_COMPAT
+    // Correct the rounded quotient using the residual from a single fused operation.
+    vector_float approx, neg_denom, correction;
+    asc_div(approx, weights, denominator, top_mask);
+    asc_mul_scalar(neg_denom, denominator, -1.0f, top_mask);
+    asc_mula(weights, approx, neg_denom, top_mask);
+    asc_div(correction, weights, denominator, top_mask);
+    asc_add(weights, approx, correction, top_mask);
+#else
+    asc_div(weights, weights, denominator, top_mask);
+#endif
+}
+
 template <uint32_t SHAPE_N, uint32_t kStride, uint32_t kNumKSplits, uint32_t kUnroll, bool kMaskRows = false>
 __simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __ubuf__ uint32_t* status, uint64_t active_rows = UINT64_MAX) {
     constexpr uint32_t kNumVectorElements = asc_get_vf_len() / sizeof(float);
@@ -33,6 +47,12 @@ __simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __u
                 asc_loadalign_postupdate(partial, partial_ptr, kStride);
                 asc_add(value, value, partial, mask);
             }
+#if DG_MEGA_GATE_CANN_COMPAT
+            // F.linear returns BF16 logits. Round once, after reducing the K partials.
+            vector_bfloat16_t rounded;
+            asc_float2bfloat16_rn(rounded, value, mask, ASC_POSITION_EVEN);
+            asc_bfloat162float(value, rounded, asc_create_mask_b16(PAT_ALL), ASC_POSITION_EVEN);
+#endif
             asc_sub(invalid, value, value, mask);
             vector_uint32_t bad;
             vector_bool finite;
@@ -41,6 +61,24 @@ __simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __u
             uint32_t count = SHAPE_N - expert_idx;
             asc_select(bad, bad, zeros, asc_update_mask_b32(count));
             asc_add(errors, errors, bad, mask);
+#if DG_MEGA_GATE_CANN_COMPAT
+            // Match CANN MoeGatingTopK's stable softplus, including the small log1p tail.
+            vector_float t, tail, log_term, positive;
+            vector_bool small;
+            asc_abs(t, value, mask);
+            asc_mul_scalar(t, t, -1.0f, mask);
+            asc_exp(t, t, mask);
+            asc_lt_scalar(small, t, 0x1p-8f, mask);
+            asc_mul_scalar(tail, t, 0.5f, mask);
+            asc_sub(tail, one, tail, mask);
+            asc_mul(tail, t, tail, mask);
+            asc_add(log_term, t, one, mask);
+            asc_ln(log_term, log_term, mask);
+            asc_select(log_term, tail, log_term, small);
+            asc_relu(positive, value, mask);
+            asc_add(value, positive, log_term, mask);
+            asc_sqrt(value, value, mask);
+#else
             // Same sqrt(log1p(q)/q) polynomial as tile-kernels' Ascend gate.
             vector_float a, t, p, negative, positive;
             vector_bool is_positive;
@@ -69,6 +107,7 @@ __simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __u
             asc_mula(positive, negative, negative, mask);
             asc_sqrt(positive, positive, mask);
             asc_select(value, positive, negative, is_positive);
+#endif
             asc_add(value, value, invalid, mask);
             uint32_t remaining = SHAPE_N - expert_idx;
             asc_storealign(values + row_idx * kStride + expert_idx, value, asc_update_mask_b32(remaining));
@@ -271,7 +310,7 @@ __simd_vf__ inline void vf_gate(
     asc_duplicate(denominator, denominator, mask);
     asc_add_scalar(denominator, denominator, 1e-20f, mask);
     asc_loadalign_brc(scale, &args->routed_scaling_factor);
-    asc_div(weights, weights, denominator, top_mask);
+    normalize_weights(weights, denominator, top_mask);
     asc_mul(weights, weights, scale, top_mask);
     asc_duplicate_scalar(one, 1.0f);
     asc_select(weights, weights, one, top_mask);
@@ -637,7 +676,7 @@ __simd_callee__ inline void store_gate_part(
     asc_duplicate_scalar(zeros, 0u);
     vector_float scale, one;
     asc_loadalign_brc(scale, &args->routed_scaling_factor);
-    asc_div(weights, weights, denominator, top_mask);
+    normalize_weights(weights, denominator, top_mask);
     asc_mul(weights, weights, scale, top_mask);
     asc_duplicate_scalar(one, 1.0f);
     asc_select(weights, weights, one, top_mask);

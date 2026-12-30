@@ -20,7 +20,7 @@ constexpr PipeEvent<PIPE_S, PIPE_MTE3> kResultFull{6};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kScoresEmpty{7};
 
 // AIC publishes complete GEMM waves; both AIVs reduce and route their token ranges.
-template <uint32_t SHAPE_N, uint32_t SHAPE_K,
+template <uint32_t SHAPE_N, uint32_t SHAPE_K, uint32_t LAST_K,
           uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t MAD_M, uint32_t MAD_N, uint32_t MAD_K,
           uint32_t kNumL1Stages, uint32_t kNumL0Stages, uint32_t kNumAICores,
@@ -41,6 +41,7 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
 
     static_assert(kNumL1Stages > 0 and kNumL1Stages <= 8 and kNumL0Stages > 0 and kNumL0Stages <= 8);
     static_assert(BLOCK_M % MAD_M == 0 and BLOCK_N % MAD_N == 0 and BLOCK_K % MAD_K == 0);
+    static_assert(LAST_K > 0 and LAST_K <= SHAPE_K);
     static_assert(kNumRows > 0 and kNumKSplits > 0);
 
     // The launcher specializes whether the task count exceeds one wave.
@@ -83,11 +84,13 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                 const auto b = gm_b.batch(k_split_idx).index(n_idx, 0);
                 const auto d = gm_d.batch(k_split_idx).index(m_idx, n_idx);
 
+                // The final split can be shorter than the batch stride.
+                const uint32_t split_k = k_split_idx + 1 == kNumKSplits ? LAST_K : SHAPE_K;
                 // GEMM: GM -> L1 -> L0 -> FP32 partials.
                 // Continue the L1 ring across waves so the next DMA uses the oldest free slot.
                 for (uint32_t k_idx = 0, l1_stage_idx = wave_idx * (ceil_div(SHAPE_K, BLOCK_K) % kNumL1Stages) % kNumL1Stages;
-                     k_idx < SHAPE_K; k_idx += BLOCK_K, l1_stage_idx = (l1_stage_idx + 1) % kNumL1Stages) {
-                    const uint32_t actual_k = min(SHAPE_K - k_idx, BLOCK_K);
+                     k_idx < split_k; k_idx += BLOCK_K, l1_stage_idx = (l1_stage_idx + 1) % kNumL1Stages) {
+                    const uint32_t actual_k = min(split_k - k_idx, BLOCK_K);
                     wait<PIPE_MTE1, PIPE_MTE2>(kL1Empty, l1_stage_idx);
                     copy_gm_to_l1(l1a[l1_stage_idx], a.index(0, k_idx), actual_m, actual_k, kL2CtrlA);
                     copy_gm_to_l1(l1b[l1_stage_idx], b.index(0, k_idx), actual_n, actual_k, kL2CtrlB);
@@ -112,12 +115,12 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                                 notify<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
                                 wait<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
                                 mad(l0c_tile, l0a_tile, l0b_tile, mad_m, mad_n, mad_k,
-                                    k_idx + BLOCK_K >= SHAPE_K and k_mad_idx + MAD_K >= actual_k ?
+                                    k_idx + BLOCK_K >= split_k and k_mad_idx + MAD_K >= actual_k ?
                                         asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
                                     k_idx == 0 and k_mad_idx == 0);
                                 notify<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
                             }
-                            if (k_idx + BLOCK_K >= SHAPE_K) {
+                            if (k_idx + BLOCK_K >= split_k) {
                                 const auto dst = d.index(m_mad_idx, n_mad_idx).ptr();
                                 if constexpr (kUseFixStaging) {
                                     if (mad_m % layout::kFixChunkRows == 0) {

@@ -67,12 +67,15 @@ static void launch_mega_gate(const MegaGateArgs& args) {
         config.block_m, config.block_n, config.mad_m, mad_n, ub_layout.num_bytes, pipeline);
     DJ_HOST_ASSERT(num_ubuf_bytes <= UBSizeBytes);
 
+    const bool cann_compat = cann_gate_splits(args.num_tokens, args.num_experts, args.hidden, num_ai_cores) != 0;
+    const auto split_k = mega_gate_split_size(args.hidden, args.num_k_splits);
     const auto code = std::format(R"(
+#define DG_MEGA_GATE_CANN_COMPAT {}
 #include <deep_gemm/mega_gate.hpp>
 
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_gate::mega_gate_impl<
-        {}, {},
+        {}, {}, {},
         {}, {}, {},
         {}, {}, {},
         {}, {}, {},
@@ -83,7 +86,8 @@ static void __instantiate() {{
 }}
 
 )",
-        args.num_experts, args.hidden / args.num_k_splits,
+        static_cast<int>(cann_compat),
+        args.num_experts, split_k, args.hidden - (args.num_k_splits - 1) * split_k,
         config.block_m, config.block_n, config.block_k,
         config.mad_m, mad_n, config.mad_k,
         config.num_l1_stages, config.num_l0_stages, num_ai_cores,
@@ -113,8 +117,8 @@ static void __instantiate() {{
     const size_t num_scratch_bytes = size_t(args.num_tokens) * args.num_k_splits * ub_layout.stride * sizeof(float);
     const auto scratch = c10::GetAllocator(c10::DeviceType::PrivateUse1)->allocate(num_scratch_bytes);
     const mega_gate::layout::KernelArgs<uint16_t> kernel_args{
-        gm_ptr<uint16_t>{args.hidden, reinterpret_cast<uintptr_t>(args.x), args.hidden / args.num_k_splits},
-        gm_ptr<uint16_t>{args.hidden, reinterpret_cast<uintptr_t>(args.weight), args.hidden / args.num_k_splits},
+        gm_ptr<uint16_t>{args.hidden, reinterpret_cast<uintptr_t>(args.x), split_k},
+        gm_ptr<uint16_t>{args.hidden, reinterpret_cast<uintptr_t>(args.weight), split_k},
         gm_ptr<float>{ub_layout.stride * args.num_k_splits, reinterpret_cast<uintptr_t>(scratch.get()), ub_layout.stride},
         args.num_tokens, gate};
     launch_replicated(kernel, options, kernel_args);

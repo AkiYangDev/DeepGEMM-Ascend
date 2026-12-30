@@ -6,6 +6,29 @@
 
 namespace deep_gemm {
 
+// CANN 9.3.0.P250 MatMulV3 on the 28-core Flash router. Changing the
+// reduction order can move a logit across a BF16 rounding boundary.
+// Reproduce these inclusive row limits with tests/check_mega_gate_cann.py.
+static uint32_t cann_gate_splits(uint32_t m, uint32_t n, uint32_t k, uint32_t cores) {
+    static const bool enabled = deep_jit::get_env<bool>("DG_MEGA_GATE_CANN_COMPAT");
+    if (not enabled or cores != 28 or n != 384 or k != 5120) return 0;
+
+    constexpr std::pair<uint32_t, uint32_t> plan[]{
+        {16, 1}, {31, 14}, {32, 8}, {46, 14}, {48, 8}, {62, 14}, {64, 8}, {66, 14},
+        {240, 8}, {249, 7}, {256, 8}, {512, 7}, {624, 4}, {640, 3}, {672, 4},
+        {704, 3}, {720, 4}, {896, 3}, {1792, 2}, {2048, 1},
+    };
+    for (const auto& [rows, splits] : plan)
+        if (m <= rows) return splits;
+    return 0;
+}
+
+static uint32_t mega_gate_split_size(uint32_t k, uint32_t splits) {
+    // The cost model uses equal splits. MatMulV3 aligns uneven splits to 128 BF16 elements.
+    constexpr uint32_t kSplitAlignment = 128;
+    return k % splits == 0 ? k / splits : align(ceil_div(k, splits), kSplitAlignment);
+}
+
 // Cost = AIC service (GEMM producer + split-partial store) pipelined against AIV service
 // (per-column ranking + partial traffic) over the gate waves.
 static double get_mega_gate_cost(const GemmDesc& d, const GemmConfig& c, uint32_t num_topk, uint32_t num_shared_experts,
@@ -78,8 +101,11 @@ static std::pair<GemmConfig, uint32_t> get_mega_gate_config(uint32_t m, uint32_t
         max_splits *= 2;
     // A batch-independent partition preserves the order of floating-point accumulation.
     if (num_fixed_rows) max_splits = std::min(max_splits, 4u);
-    for (uint32_t num_k_splits = num_fixed_rows ? max_splits : 1; num_k_splits <= max_splits; num_k_splits *= 2) {
-        d.k = k / num_k_splits;
+    const auto fixed_splits = cann_gate_splits(m, n, k, d.num_cores);
+    if (fixed_splits) max_splits = fixed_splits;
+    const uint32_t min_splits = (num_fixed_rows or fixed_splits) ? max_splits : 1;
+    for (uint32_t num_k_splits = min_splits; num_k_splits <= max_splits; num_k_splits *= 2) {
+        d.k = mega_gate_split_size(k, num_k_splits);
         d.num_groups = num_k_splits;
         d.outer_stride_d = n * num_k_splits;
         for (uint32_t block_m = FRAC_MN; block_m <= m_limit; block_m += FRAC_MN) {

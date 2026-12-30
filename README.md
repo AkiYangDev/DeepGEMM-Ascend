@@ -169,6 +169,7 @@ Each `DG_JIT_*` variable falls back to the corresponding global `DJ_JIT_*` varia
 - General
     - `DG_JIT_DEBUG`: `0` or `1`, enable JIT debugging features, including compiler commands, load-time reporting, and the selected config per shape; `0` by default
     - `DG_PRINT_CONFIGS`: `0` or `1`, print the selected config for each shape, `0` by default
+    - `DG_MEGA_GATE_CANN_COMPAT`: opt into the CANN 9.3.0.P250 BF16 router profile before the first MegaGate call. It matches the projection reduction order and MoeGatingTopK arithmetic for the 28-core Flash router (5,120 hidden channels, 384 experts, 1–2,048 rows). Other shapes and the default (`0`) retain the original FP32 scoring path. Run `python tests/check_mega_gate_cann.py` to check the profile against the installed CANN kernels.
 - JIT cache
     - `DG_JIT_CACHE_DIR`: string, cache directory (or a `:`-separated list of directories) for compiled kernels; lookup searches all paths front-to-back (first hit wins) and a cache miss compiles into the first path, `$HOME/.dj` by default
 - Compiler output and artifacts
