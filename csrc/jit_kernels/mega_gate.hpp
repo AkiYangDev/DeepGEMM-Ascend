@@ -68,6 +68,7 @@ static void launch_mega_gate(const MegaGateArgs& args) {
     DJ_HOST_ASSERT(num_ubuf_bytes <= UBSizeBytes);
 
     const auto code = std::format(R"(
+#define DG_MEGA_GATE_BF16_ROUTER {}
 #include <deep_gemm/mega_gate.hpp>
 
 static void __instantiate() {{
@@ -83,7 +84,7 @@ static void __instantiate() {{
 }}
 
 )",
-        args.num_experts, args.hidden / args.num_k_splits,
+        int(use_bf16_router()), args.num_experts, args.hidden / args.num_k_splits,
         config.block_m, config.block_n, config.block_k,
         config.mad_m, mad_n, config.mad_k,
         config.num_l1_stages, config.num_l0_stages, num_ai_cores,

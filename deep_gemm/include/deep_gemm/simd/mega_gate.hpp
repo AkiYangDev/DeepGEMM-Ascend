@@ -7,6 +7,43 @@
 
 namespace deep_gemm::mega_gate {
 
+// Match the BF16 linear output and the arch35 CANN sqrt-softplus evaluation.
+// Below 2^-8 use t - t^2/2 to avoid losing t in the FP32 addition 1 + t.
+__simd_callee__ inline void bf16_router_score(vector_float& value, vector_float one, vector_bool mask) {
+    vector_bfloat16_t rounded;
+    asc_float2bfloat16_rn(rounded, value, mask, ASC_POSITION_EVEN);
+    asc_bfloat162float(value, rounded, mask, ASC_POSITION_EVEN);
+    vector_float t, half_t, small, log_term, positive;
+    vector_bool use_series;
+    asc_abs(t, value, mask);
+    asc_mul_scalar(t, t, -1.0f, mask);
+    asc_exp(t, t, mask);
+    asc_lt_scalar(use_series, t, 0x1p-8f, mask);
+    asc_mul_scalar(half_t, t, 0.5f, mask);
+    asc_sub(small, one, half_t, mask);
+    asc_mul(small, t, small, mask);
+    asc_add_scalar(log_term, t, 1.0f, mask);
+    asc_ln(log_term, log_term, mask);
+    asc_select(log_term, small, log_term, use_series);
+    asc_relu(positive, value, mask);
+    asc_add(value, positive, log_term, mask);
+    asc_sqrt(value, value, mask);
+}
+
+__simd_callee__ inline void normalize_weights(vector_float& weights, vector_float denominator, vector_bool mask) {
+#if DG_MEGA_GATE_BF16_ROUTER
+    // Recover the division residual with a fused multiply-add before rounding.
+    vector_float quotient, negated;
+    asc_div(quotient, weights, denominator, mask);
+    asc_mul_scalar(negated, quotient, -1.0f, mask);
+    asc_mula(weights, negated, denominator, mask);
+    asc_div(weights, weights, denominator, mask);
+    asc_add(weights, quotient, weights, mask);
+#else
+    asc_div(weights, weights, denominator, mask);
+#endif
+}
+
 template <uint32_t SHAPE_N, uint32_t kStride, uint32_t kNumKSplits, uint32_t kUnroll, bool kMaskRows = false>
 __simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __ubuf__ uint32_t* status, uint64_t active_rows = UINT64_MAX) {
     constexpr uint32_t kNumVectorElements = asc_get_vf_len() / sizeof(float);
@@ -41,6 +78,9 @@ __simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __u
             uint32_t count = SHAPE_N - expert_idx;
             asc_select(bad, bad, zeros, asc_update_mask_b32(count));
             asc_add(errors, errors, bad, mask);
+#if DG_MEGA_GATE_BF16_ROUTER
+            bf16_router_score(value, one, mask);
+#else
             // Same sqrt(log1p(q)/q) polynomial as tile-kernels' Ascend gate.
             vector_float a, t, p, negative, positive;
             vector_bool is_positive;
@@ -69,6 +109,7 @@ __simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __u
             asc_mula(positive, negative, negative, mask);
             asc_sqrt(positive, positive, mask);
             asc_select(value, positive, negative, is_positive);
+#endif
             asc_add(value, value, invalid, mask);
             uint32_t remaining = SHAPE_N - expert_idx;
             asc_storealign(values + row_idx * kStride + expert_idx, value, asc_update_mask_b32(remaining));
@@ -271,7 +312,7 @@ __simd_vf__ inline void vf_gate(
     asc_duplicate(denominator, denominator, mask);
     asc_add_scalar(denominator, denominator, 1e-20f, mask);
     asc_loadalign_brc(scale, &args->routed_scaling_factor);
-    asc_div(weights, weights, denominator, top_mask);
+    normalize_weights(weights, denominator, top_mask);
     asc_mul(weights, weights, scale, top_mask);
     asc_duplicate_scalar(one, 1.0f);
     asc_select(weights, weights, one, top_mask);
@@ -637,7 +678,7 @@ __simd_callee__ inline void store_gate_part(
     asc_duplicate_scalar(zeros, 0u);
     vector_float scale, one;
     asc_loadalign_brc(scale, &args->routed_scaling_factor);
-    asc_div(weights, weights, denominator, top_mask);
+    normalize_weights(weights, denominator, top_mask);
     asc_mul(weights, weights, scale, top_mask);
     asc_duplicate_scalar(one, 1.0f);
     asc_select(weights, weights, one, top_mask);

@@ -1,5 +1,7 @@
 """Mega Gate correctness tests and cold-L2 kernel benchmarks."""
 
+import os
+
 import torch
 import torch.nn.functional as F
 
@@ -67,6 +69,8 @@ def run_mega_gate(inputs, outputs):
 
 
 def run_reference_gemm(inputs) -> torch.Tensor:
+    if os.getenv('DG_MEGA_GATE_BF16_ROUTER') == '1':
+        return F.linear(inputs['x'], inputs['weight']).float()
     logits = torch.empty(
         (inputs['x'].shape[0], inputs['weight'].shape[0]), dtype=torch.float32, device=inputs['x'].device)
     deep_gemm.aclnn_bf16_gemm_nt(inputs['x'], inputs['weight'], logits)
@@ -155,5 +159,33 @@ def test_mega_gate(skip_prof: bool = False) -> None:
     print()
 
 
+def test_bf16_router():
+    if os.getenv('DG_MEGA_GATE_BF16_ROUTER') != '1':
+        return
+    # At the cutoff, 1 and 1 + 2^-9 round to the same BF16 value. Check
+    # the tie as well as ordinary routing with and without packed rows.
+    torch.manual_seed(221)
+    for rows in (2, 128):
+        # Keep the projection exact so that the comparison isolates scoring
+        # and normalization from shape-dependent GEMM accumulation order.
+        x = torch.eye(rows, 5120, dtype=torch.bfloat16)
+        x[0, rows] = 1
+        weight = torch.randn(384, 5120).bfloat16()
+        weight[:, [0, rows]] = 0
+        weight[:5, 0] = torch.arange(8, 3, -1)
+        weight[106, 0] = weight[136, 0] = 1
+        weight[136, rows] = 2 ** -9
+        x, weight = x.npu(), weight.npu()
+        bias = torch.zeros(384, device='npu')
+        logits = F.linear(x, weight).float()
+        expected, indices, _ = torch.ops.npu.npu_moe_gating_top_k(
+            logits, 6, bias=bias, norm_type=2, routed_scaling_factor=1.0)
+        ids, weights = deep_gemm.bf16_mega_gate(x, weight, 6, False, 0, 1.0, 0, bias=bias)
+        assert ids[0, -1].item() == 106
+        assert torch.equal(ids, indices.long())
+        assert torch.equal(weights, expected)
+
+
 if __name__ == '__main__':
+    test_bf16_router()
     test_mega_gate()

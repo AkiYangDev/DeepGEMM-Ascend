@@ -50,6 +50,13 @@ static double get_mega_gate_cost(const GemmDesc& d, const GemmConfig& c, uint32_
     return (std::max(aic_time_ns, aiv_time_ns) + std::min(aic_time_ns, aiv_time_ns) / num_gate_waves) / 1000;
 }
 
+// The host configuration cache is process-wide. Keep the projection mode fixed
+// for its lifetime, including graph capture and replay.
+static bool use_bf16_router() {
+    static const bool enabled = deep_jit::get_env<bool>("DG_MEGA_GATE_BF16_ROUTER");
+    return enabled;
+}
+
 static std::pair<GemmConfig, uint32_t> get_mega_gate_config(uint32_t m, uint32_t n, uint32_t k, uint32_t num_topk,
                                                             uint32_t num_shared_experts, bool simple_routing, uint32_t num_fixed_rows) {
     GemmDesc d{};
@@ -73,7 +80,8 @@ static std::pair<GemmConfig, uint32_t> get_mega_gate_config(uint32_t m, uint32_t
     double best_cost = std::numeric_limits<double>::infinity();
     // Keep split K aligned to the base K block and at least four base blocks long.
     uint32_t max_splits = 1;
-    while (2 * max_splits <= d.num_cores and k % (2 * max_splits * min_block_k) == 0 and
+    // Adding split-K partials can cross a BF16 rounding boundary before TopK.
+    while (not use_bf16_router() and 2 * max_splits <= d.num_cores and k % (2 * max_splits * min_block_k) == 0 and
            k / (2 * max_splits) >= 4 * min_block_k)
         max_splits *= 2;
     // A batch-independent partition preserves the order of floating-point accumulation.

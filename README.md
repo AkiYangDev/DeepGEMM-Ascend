@@ -129,6 +129,23 @@ PY
 
 ## Interfaces
 
+### MegaGate routing precision
+
+`bf16_mega_gate` accepts BF16 inputs and normally scores the FP32 projection.
+To compare against a BF16 linear layer followed by CANN `MoeGatingTopK` with
+`norm_type=2`, set the following before starting each worker with the full wheel.
+
+```bash
+export DG_MEGA_GATE_BF16_ROUTER=1
+```
+
+This mode uses one K partition, rounds the projection to BF16 before scoring,
+and follows the CANN sqrt-softplus and weight normalization order. The fused
+operator still returns FP32 weights. Different matrix multiplication schedules
+can round close scores differently. A single K partition also limits parallelism,
+so measure latency at the batch sizes you serve. The choice is fixed on the first
+MegaGate call. Unset the variable and restart the workers for the default path.
+
 ### Kernel Interface
 
 Please refer to [DeepGEMM's interfaces](https://github.com/deepseek-ai/DeepGEMM#interfaces) for the kernel APIs.
