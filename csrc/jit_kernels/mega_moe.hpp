@@ -39,7 +39,9 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const bool ep8_mte = config.num_ranks == 8 && jit->device.get_num_sms() == 28;
     // Select one schedule for the entire group, including ranks with zero local tokens.
     // LL's per-expert fast metadata has a fixed capacity; larger prefill buffers use HT.
-    const bool is_low_latency = args.low_latency.value_or(
+    const bool ht_only = workspace.combine_geometry.ht_only;
+    DJ_HOST_ASSERT(!ht_only or !args.low_latency.value_or(false), "HT-only workspace cannot launch LL Combine");
+    const bool is_low_latency = !ht_only and args.low_latency.value_or(
         (ep8_mte or args.urma_channels != nullptr) and
         config.num_max_tokens_per_rank <= mega_moe::layout::kNumFastSrcSlotsPerExpert);
     if (is_low_latency)
@@ -68,7 +70,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -80,7 +82,7 @@ static void __instantiate() {{
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
         args.rms_weight != nullptr, args.timer != nullptr, static_cast<uint32_t>(config.pod_union_sync), interleave_nz,
-        workspace.combine_geometry.topk, workspace.combine_geometry.tokens, workspace.combine_geometry.hidden);
+        workspace.combine_geometry.topk, workspace.combine_geometry.tokens, workspace.combine_geometry.hidden, ht_only);
     deep_jit::ascend::CompilerOptions options;
     // CANN 9.3 的 Hcomm 设备头在 Bisheng C++20 下与系统 libstdc++ 冲突。
     if (use_urma)
