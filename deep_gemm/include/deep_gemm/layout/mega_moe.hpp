@@ -332,6 +332,7 @@ struct RetiredState {
 
 struct CombineGeometry {
     uint32_t topk, tokens, hidden;
+    bool ht_only = false;
 
     // A view with a different pitch can dirty rows beyond the usual slot
     // prefixes. The next launch must then rearm the entire reserved bank.
@@ -405,7 +406,9 @@ public:
     // Packed LL returns occupy a compact prefix of the same reserved bank.
     CombineGeometry combine_geometry;
     const uint64_t combine_bank_elems = combine_geometry.bank_elems();
-    Buffer<bf16_t> combine_input{next_offset, 2 * combine_bank_elems, kNumBufferAlignmentBytes};
+    // Only LL alternates banks. Views must keep the root allocation's offsets.
+    const uint64_t combine_elems = (combine_geometry.ht_only ? 1 : 2) * combine_bank_elems;
+    Buffer<bf16_t> combine_input{next_offset, combine_elems, kNumBufferAlignmentBytes};
 
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};

@@ -52,7 +52,8 @@ class SymmBuffer:
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
     Single-layer 32-core EP8 uses MTE in automatic mode. Explicit LL requires URMA on 32 cores.
-    Views share the root handle and its channels.
+    Set ht_only=True to reserve one Combine bank and use MTE without LL.
+    Views inherit the root layout and transport. All ranks must agree.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
     """
@@ -65,7 +66,7 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
-                 *, input_dtype: torch.dtype | None = None):
+                 *, input_dtype: torch.dtype | None = None, ht_only: bool | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         if input_dtype is None:
@@ -87,9 +88,12 @@ class SymmBuffer:
         if base is not None and (base.x is None or base.input_dtype != input_dtype):
             raise ValueError("A view must use the activation dtype of its base buffer")
 
+        if base is not None and ht_only is not None and ht_only != base.ht_only:
+            raise ValueError("A view must use the Combine layout of its base buffer")
+        self.ht_only = base.ht_only if base is not None else bool(ht_only)
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, self.ht_only)
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
@@ -108,7 +112,7 @@ class SymmBuffer:
          self._expert_recv_count, self.x_A4, self.x_A4_sf) = slice_input_buffers(self.handle)
         self._combine_urma_rows = None if base is None else base._combine_urma_rows
         if base is None:
-            if group.size() in (8, 16, 32, 64):
+            if not self.ht_only and group.size() in (8, 16, 32, 64):
                 # Agree on the transport before any rank starts channel setup.
                 host = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
                 peers = [None] * group.size()

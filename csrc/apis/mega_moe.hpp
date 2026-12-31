@@ -29,7 +29,7 @@ namespace py = pybind11;
 static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                                        uint32_t num_max_tokens_per_rank, uint32_t num_topk,
                                        uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts,
-                                       bool native_a4) {
+                                       bool native_a4, bool ht_only = false) {
     DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
     DJ_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
     DJ_HOST_ASSERT(num_experts <= layout::kNumMaxExperts and num_experts / num_ranks <= layout::kNumMaxLocalExperts);
@@ -42,7 +42,8 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     DJ_HOST_ASSERT(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk <
                    layout::kCountArrivalBit);
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
-                              num_topk, hidden, intermediate_hidden, layout::PodUnionSync::kOff, native_a4}};
+                              num_topk, hidden, intermediate_hidden, layout::PodUnionSync::kOff, native_a4},
+                             0, {num_topk, num_max_tokens_per_rank, hidden, ht_only}};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -82,11 +83,11 @@ struct SymmBuffer {
         return combine_urma_rows;
     }
 
-    layout::Workspace get_workspace(layout::Config config) {
+    layout::Workspace get_workspace(layout::Config config, bool ht_only = false) {
         DJ_HOST_ASSERT(num_max_progress_blocks == 0 or pod_union_sync == config.pod_union_sync,
                        "POD Union 4x4 mode must match the registered buffer layout");
-        const layout::Workspace workspace{config, num_max_progress_blocks, combine_geometry};
-        const layout::CombineGeometry requested{config.num_topk, config.num_max_tokens_per_rank, config.hidden};
+        const layout::CombineGeometry requested{config.num_topk, config.num_max_tokens_per_rank, config.hidden, ht_only};
+        const layout::Workspace workspace{config, num_max_progress_blocks, has_layout() ? combine_geometry : requested};
         DJ_HOST_ASSERT(requested.bank_elems() <= workspace.combine_bank_elems,
                        "The view requires a larger persistent combine bank than its base reserves");
         DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= config.get_num_max_progress_blocks(),
@@ -116,13 +117,13 @@ static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
 static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
-    const std::string& activation, uint32_t num_shared_experts = 0) {
+    const std::string& activation, uint32_t num_shared_experts = 0, bool ht_only = false) {
     DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp4xfp4") and activation == "swiglu");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                         hidden, intermediate_hidden, num_shared_experts, mma_type == "fp4xfp4");
-    auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
+                                         hidden, intermediate_hidden, num_shared_experts, mma_type == "fp4xfp4", ht_only);
+    auto slice_input_buffers = [config = workspace.config, ht_only](SymmBuffer& handle) {
         const bool initialize_banks = !handle.has_layout();
-        const auto workspace = handle.get_workspace(config);
+        const auto workspace = handle.get_workspace(config, ht_only);
         const auto& buffer = handle.buffer;
         DJ_HOST_ASSERT(buffer.dim() == 1 and buffer.scalar_type() == torch::kInt8 and buffer.is_contiguous());
         const int64_t num_tokens = config.num_max_tokens_per_rank;
@@ -151,7 +152,7 @@ static auto get_symm_buffer_size_for_mega_moe(
             {config.num_ranks, config.num_experts / config.num_ranks}, torch::kInt32);
         if (initialize_banks) {
             slice_buffer(buffer, workspace.combine_input.offset,
-                {static_cast<int64_t>(2 * workspace.combine_bank_elems * sizeof(uint16_t))},
+                {static_cast<int64_t>(workspace.combine_elems * sizeof(uint16_t))},
                 torch::kInt8).fill_(-1);
         }
         return std::make_tuple(x, x_sf, topk_idx, topk_weights,
@@ -349,7 +350,7 @@ static void register_apis(py::module_& m) {
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
-          py::arg("num_shared_experts") = 0);
+          py::arg("num_shared_experts") = 0, py::arg("ht_only") = false);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
